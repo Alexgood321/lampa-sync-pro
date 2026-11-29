@@ -55,3 +55,11 @@ jobs:
           python3 -m py_compile scripts/sync_catalog.py scripts/publish_catalog_release.py
           python3 tests/test_catalog_autoversion.py
           python3 scripts/publish_catalog_release.py
+
+      - name: Purge My Store loader CDN alias
+        run: |
+          # The installed loader URL is stable (@main), so purge this alias
+          # after a catalog event. Actual runtimes remain immutable SHA-pins.
+          curl --fail --silent --show-error --retry 2 --max-time 15 \
+            'https://purge.jsdelivr.net/gh/Alexgood321/store@main/my_store_loader.js' \
+            || echo "::warning::CDN loader purge failed; next HTTP refresh will recover"
