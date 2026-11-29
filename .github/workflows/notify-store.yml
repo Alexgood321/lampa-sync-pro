@@ -45,6 +45,7 @@ jobs:
           token: ${{ secrets.STORE_DISPATCH_TOKEN }}
           path: _my_store_catalog
           persist-credentials: true
+          fetch-depth: 0
       - name: Verify and publish catalog with automatic My Store version
         working-directory: _my_store_catalog
         env:
