@@ -65,6 +65,19 @@ function admit(body,approval,gate){
 // Invalid HDRezka events must be durably quarantined before a later sequence
 // is sent (otherwise re-insertion could violate monotonic device_seq).
 // A failure in persistence must leave the entire original queue untouched.
+function utf8Length(s){
+  // Works in Lampa WebViews without Node Buffer or TextEncoder.
+  let n=0;
+  for(let i=0;i<s.length;i++){
+    const c=s.charCodeAt(i);
+    if(c<128)n++;
+    else if(c<2048)n+=2;
+    else if(c>=0xd800&&c<=0xdbff&&i+1<s.length&&
+      s.charCodeAt(i+1)>=0xdc00&&s.charCodeAt(i+1)<=0xdfff){n+=4;i++;}
+    else n+=3;
+  }
+  return n;
+}
 function planBatch(queue,device,currentRevision){
   if(!Array.isArray(queue)||!uuid(device)||!rev(currentRevision))
     return {ok:false,reason:'queue_identity'};
@@ -89,7 +102,7 @@ function planBatch(queue,device,currentRevision){
     }
     // jsonb::text inserts spaces; conservative headroom below server 100000.
     let size;
-    try{size=Buffer.byteLength(JSON.stringify(e),'utf8')+4*(Object.keys(e).length+
+    try{size=utf8Length(JSON.stringify(e))+4*(Object.keys(e).length+
       Object.keys(e.source_recipe||{}).length+1);}
     catch(ignore){return {ok:false,reason:'serialization'};}
     if(size>90000)return {ok:false,reason:'oversized_event'};
@@ -118,6 +131,6 @@ function selectResume(snapshot,media,approval,owner,device){
   if(!v.ok||sourceKey(v.event)!==s.source_key||
      !matchesApproval(v.event,approval,owner,device))return null;
   // Completed content stays explicit; no inferred next-episode or auto-start.
-  return {...v.event,watched_state:w.state,revision:p.updated_revision};
+  return {...v.event,source_key:s.source_key,watched_state:w.state,revision:p.updated_revision};
 }
 module.exports={admit,preflight,planBatch,selectResume,matchesApproval};
