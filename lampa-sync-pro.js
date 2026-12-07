@@ -426,10 +426,11 @@ function selectResume(snapshot,media,approval,owner,device){
       var finalKind=d>=60&&p/d>=0.9?'completed':kind;
       if(ctx.writeCompleted)return false;
       if(ctx.lastPosition===p&&ctx.lastDuration===d&&finalKind!=='stopped')return false;
-      if(ctx.writeStarted&&!Number.isSafeInteger(ctx.ackRevision))return false;
+      // Offline checkpoints retain the original revision until the preceding
+      // transaction is positively acknowledged; never invent a newer revision.
       // A newer snapshot for this episode means the active session may have
       // been reset or superseded. Do not silently adopt its revision.
-      if(ctx.writeStarted&&state.snapshot&&(state.snapshot.watch_state||[]).some(function(w){
+      if(ctx.writeStarted&&Number.isSafeInteger(ctx.ackRevision)&&state.snapshot&&(state.snapshot.watch_state||[]).some(function(w){
         return w.media_key===c.media_key&&w.episode_key===c.episode_key&&
           Number(w.updated_revision)>ctx.ackRevision;
       })){ctx.writeEligible=false;inc('pilot_stale_session');return false;}
@@ -439,12 +440,12 @@ function selectResume(snapshot,media,approval,owner,device){
         var a=pilotCore.admit(input,approval,gate);
         if(!a.ok)return null;
         var e=Object.assign({},a.event,{event_id:uuid(),device_id:state.deviceId,
-          device_seq:state.seq+offset,base_revision:ctx.writeStarted?ctx.ackRevision:ctx.baseRevision,playback_session_id:ctx.id});
+          device_seq:state.seq+offset,base_revision:Number.isSafeInteger(ctx.ackRevision)?ctx.ackRevision:ctx.baseRevision,playback_session_id:ctx.id});
         return pilotCore.preflight(e,state.deviceId,state.revision).ok?e:null;
       }
       var start=ctx.writeStarted?null:make('started',0,0,1),finish=make(finalKind,p,d,ctx.writeStarted?1:2);
       if(!finish||(!ctx.writeStarted&&(!start||start.event_id===finish.event_id)))return false;
-      if(state.outbox.some(function(e){return e.source_kind==='hdrezka'&&e.playback_session_id===ctx.id;}))return false;
+      if(hdrezkaQuarantine.some(function(q){return q.event&&q.event.playback_session_id===ctx.id;}))return false;
       // Do not recreate an episode after a locally queued manual reset.
       if(state.outbox.some(function(e){return e.media_key===c.media_key&&e.episode_key===c.episode_key&&
         (e.kind==='marked_unwatched'||e.kind==='deleted');}))return false;
@@ -1423,6 +1424,8 @@ function selectResume(snapshot,media,approval,owner,device){
         batch[1].playback_session_id!==batch[0].playback_session_id))batch=batch.slice(0,1);
       if(batch[0].kind!=='started'){
         batch=batch.slice(0,1);
+        if(hdrezkaQuarantine.some(function(q){return q.event&&q.event.playback_session_id===batch[0].playback_session_id;}))
+          return quarantineHdrezka(batch,'rejected_hdrezka_session',done,owner,recoveryCount,revisionRetries);
         if(['progress','paused','stopped','completed'].indexOf(batch[0].kind)<0||
           !hdrezkaShadow.preflightSingle(batch[0]))
           return quarantineHdrezka(batch,'invalid_hdrezka_checkpoint',done,owner,recoveryCount,revisionRetries);
@@ -1475,7 +1478,17 @@ function selectResume(snapshot,media,approval,owner,device){
       if(hdBatch)hdrezkaShadow.ack(batch,data);
       state.outbox.splice(0,batch.length);
       state.revision = Math.max(0,Math.floor(number(data.revision)));
-      rebaseRemainder(base,state.revision,batch,number(data.ignored));
+      if(hdBatch){
+        // Rebase only positively accepted, same-session successors. Never
+        // advance a stale checkpoint after a duplicate/ignored response.
+        if(data.accepted===batch.length&&!data.duplicates&&!data.ignored){
+          var previous=batch[batch.length-1];
+          state.outbox.forEach(function(e){
+            if(e.source_kind==='hdrezka'&&e.playback_session_id===previous.playback_session_id&&
+              e.base_revision===previous.base_revision)e.base_revision=state.revision;
+          });
+        }
+      }else rebaseRemainder(base,state.revision,batch,number(data.ignored));
       save();
       flushQueue(done,owner,recoveryCount||0,0);
     });
