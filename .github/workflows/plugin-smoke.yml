@@ -34,7 +34,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Alexgood321/lampa-hdrezka
-          ref: 9f71b469b3e5bcff1055d7198b2d4fa4b63d292c
+          ref: ddbe65a9c4306e1453ea34c0a14e13e734405161
           path: .hdrezka-shadow-fixture
           persist-credentials: false
       - name: HDRezka cross-plugin SHADOW lifecycle
