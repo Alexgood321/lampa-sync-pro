@@ -310,8 +310,30 @@ function selectResume(snapshot,media,approval,owner,device){
       }catch(ignore){inc('invalid');return 'invalid';}
     }
     function alive(ctx) {
-      return !!ctx && enabled() && ctx.owner===state.userId && ctx.device===state.deviceId;
+      return !!ctx && !STOPPED && loaded && (enabled()||ctx.cloudOwned===true) &&
+        ctx.owner===state.userId && ctx.device===state.deviceId;
     }
+    function eligible(ctx){
+      return HDREZKA_PILOT_WRITE_ENABLED && alive(ctx) && !!approval &&
+        option('capture',true) && !!state.auth && ctx.shape &&
+        state.outbox.length<=598 && hdrezkaQuarantine.length<100 &&
+        pilotCore.matchesApproval({media_key:ctx.candidate.media_key,episode_key:ctx.candidate.episode_key,
+          source_recipe:ctx.candidate.source_recipe},approval,state.userId,state.deviceId);
+    }
+    function reserveNative(marker){
+      return !!pending && pending.id===marker && eligible(pending);
+    }
+    function claimNative(marker){
+      if(!running||running.id!==marker||['created','started'].indexOf(running.phase)<0||
+        !eligible(running))return false;
+      running.cloudOwned=true;
+      return true;
+    }
+    function drain(){
+      if(running&&running.cloudOwned){pending=null;return;}
+      clear();
+    }
+    function activeCloud(){return !!(running&&running.cloudOwned);}
     function create(data){
       running=null;blocked=marked(data);
       var p=pending;pending=null;
@@ -329,10 +351,7 @@ function selectResume(snapshot,media,approval,owner,device){
       }
       running.phase=external?'external':'started';
       running.baseRevision=state.revision;
-      running.writeEligible=HDREZKA_PILOT_WRITE_ENABLED && !external && !!approval &&
-        option('capture',true) && !!state.auth && running.shape &&
-        pilotCore.matchesApproval({media_key:running.candidate.media_key,episode_key:running.candidate.episode_key,
-          source_recipe:running.candidate.source_recipe},approval,state.userId,state.deviceId);
+      running.writeEligible=!external&&eligible(running);
       running.nextCheckpoint=Date.now()+20000;
       preview=null;
       inc(external?'external_handoff':'start_signal');
@@ -413,7 +432,7 @@ function selectResume(snapshot,media,approval,owner,device){
     // First pilot sends a pair only after confirmed native playback ends.
     // Same captured base revision and session, atomic server transaction.
     function queueConfirmed(ctx,p,d,kind){
-      if(!HDREZKA_PILOT_WRITE_ENABLED||!ctx.writeEligible||!alive(ctx)||!state.auth||
+      if(!HDREZKA_PILOT_WRITE_ENABLED||!ctx.cloudOwned||!ctx.writeEligible||!alive(ctx)||!state.auth||
         !approval||!option('capture',true)||!validUUID(state.deviceId)||
         !isSafeSeq(ctx.baseRevision)||ctx.baseRevision>state.revision||
         p<=0||d<=0||state.outbox.length>598||hdrezkaQuarantine.length>=100||
@@ -489,7 +508,7 @@ function selectResume(snapshot,media,approval,owner,device){
       var copy=null;if(last){copy={};for(k in last)if(Object.prototype.hasOwnProperty.call(last,k))copy[k]=last[k];}
       return {schema:1,mode:enabled()?'SHADOW':'LEGACY',counts:c,last:copy,preview:preview?Object.assign({},preview):null};
     }
-    return {api:{version:1,prepare:prepare,report:report},approveLast:approveLast,resumeRecord:resumeRecord,preflightPair:preflightPair,preflightSingle:function(e){return pilotCore.preflight(e,state.deviceId,state.revision).ok;},ack:ack,checkpointNative:checkpointNative,clear:clear,create:create,
+    return {api:{version:1,prepare:prepare,report:report,reserveNative:reserveNative,claimNative:claimNative},drain:drain,activeCloud:activeCloud,approveLast:approveLast,resumeRecord:resumeRecord,preflightPair:preflightPair,preflightSingle:function(e){return pilotCore.preflight(e,state.deviceId,state.revision).ok;},ack:ack,checkpointNative:checkpointNative,clear:clear,create:create,
       start:start,time:time,close:close,marked:marked,blocked:function(){return blocked;}};
   })();
 
@@ -604,7 +623,7 @@ function selectResume(snapshot,media,approval,owner,device){
   function storeAuth(data) {
     if (!data || !data.access_token || !data.refresh_token || !data.user || !validUUID(data.user.id)) return false;
     var user = str(data.user.id);
-    if(state.userId&&state.userId!==user&&hasPendingHdrezka()){note('Сначала синхронизируйте очередь HDRezka');return false;}
+    if(state.userId&&state.userId!==user&&(hasPendingHdrezka()||hdrezkaShadow.activeCloud())){note('Сначала синхронизируйте очередь HDRezka');return false;}
     if(state.userId!==user){hdrezkaShadow.clear();hdrezkaQuarantine=[];}
     if (state.userId && state.userId !== user) {
       realtimeStop();
@@ -767,7 +786,7 @@ function selectResume(snapshot,media,approval,owner,device){
     });
   }
   function logout() {
-    if(hasPendingHdrezka()){note('Сначала синхронизируйте очередь HDRezka');return;}
+    if(hasPendingHdrezka()||hdrezkaShadow.activeCloud()){note('Сначала завершите просмотр и синхронизируйте очередь HDRezka');return;}
     hdrezkaShadow.clear();hdrezkaQuarantine=[];
     finishResumeLoading();
     realtimeStop();
@@ -3130,7 +3149,7 @@ function selectResume(snapshot,media,approval,owner,device){
     L.SettingsApi.addParam({component:'lampa_sync_pro',
       param:{name:'lsp_hdrezka_shadow',type:'trigger',default:false},
       field:{name:'HDRezka: диагностика SHADOW',description:'Только локальная проверка событий, без записи в облако'},
-      onChange:function(v){L.Storage.set('lsp_hdrezka_shadow',v===true||v==='true');hdrezkaShadow.clear();}});
+      onChange:function(v){L.Storage.set('lsp_hdrezka_shadow',v===true||v==='true');hdrezkaShadow.drain();}});
     button('lsp_hdrezka_approve_preview','HDRezka: подтвердить соответствие для проверки','Только после независимой проверки карточки и серии; без записи в базу',function(){
       if(!L.Select||typeof L.Select.show!=='function')return note('Меню подтверждения недоступно');
       var report=hdrezkaShadow.api.report(), last=report.last;
