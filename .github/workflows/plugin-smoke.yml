@@ -5,12 +5,18 @@ on:
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'
+      - 'tests/*.cjs'
+      - 'tests/*.sql'
+      - 'supabase/migrations/**'
       - 'adapters/**'
       - '.github/workflows/plugin-smoke.yml'
   pull_request:
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'
+      - 'tests/*.cjs'
+      - 'tests/*.sql'
+      - 'supabase/migrations/**'
       - 'adapters/**'
       - '.github/workflows/plugin-smoke.yml'
 
@@ -30,11 +36,13 @@ jobs:
         run: node --check lampa-sync-pro.js
       - name: HDRezka v1 contract (isolated)
         run: node --test tests/hdrezka_contract_smoke.js
+      - name: HDRezka pilot safety core
+        run: node --test tests/hdrezka_pilot_gates.test.cjs
       - name: Checkout pinned HDRezka diagnostic counterpart
         uses: actions/checkout@v4
         with:
           repository: Alexgood321/lampa-hdrezka
-          ref: ddbe65a9c4306e1453ea34c0a14e13e734405161
+          ref: f1087433c98b861104ab2b7e7590cc01f906ddeb
           path: .hdrezka-shadow-fixture
           persist-credentials: false
       - name: HDRezka cross-plugin SHADOW lifecycle
@@ -67,3 +75,49 @@ jobs:
         run: node tests/auto_sync_smoke.js
       - name: Realtime per-account WebSocket delivery
         run: node tests/realtime_smoke.js
+  pilot-sql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: local_ci_only
+          POSTGRES_DB: lsp_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d lsp_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: local_ci_only
+      PGDATABASE: lsp_ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap minimal synthetic Supabase roles and auth
+        run: |
+          psql -v ON_ERROR_STOP=1 <<'SQL'
+          create role anon nologin;
+          create role authenticated nologin;
+          create schema auth;
+          create function auth.uid() returns uuid language sql stable as $$
+            select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid
+          $$;
+          grant usage on schema auth to authenticated,anon;
+          grant execute on function auth.uid() to authenticated,anon;
+          create publication supabase_realtime;
+          SQL
+      - name: Apply exact repository migrations to disposable PostgreSQL
+        run: |
+          for f in supabase/migrations/*.sql; do
+            psql -v ON_ERROR_STOP=1 -f "$f"
+          done
+      - name: HDRezka transactional regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/hdrezka_pilot_sql.sql
+      - name: Existing SQL smoke
+        run: psql -v ON_ERROR_STOP=1 -f tests/supabase_smoke.sql
