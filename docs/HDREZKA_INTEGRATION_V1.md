@@ -30,15 +30,15 @@ Use version/capability negotiation independent of load order. Correlate a one-sh
 
 ## Gate status
 
-Repository rollback branches created and verified. Existing CI baseline identified. Phase A and SHADOW wiring are implemented in isolated draft branches. Protected data backup, canonical identity evidence, real device validation, pilot writes, migration and production publication remain pending. No production data changes are authorized by this draft.
+Repository rollback branches created and verified. Existing CI baseline identified. Phase A and SHADOW wiring are implemented; publication to main/My Store for opt-in device diagnostics was explicitly approved on 2026-12-07. Protected data backup, canonical identity evidence, real device validation, pilot writes, migration and production publication remain pending. Only opt-in diagnostic runtime publication is authorized; no new HDRezka production data writes are authorized.
 
 ## SHADOW: стендовая проверка 7 декабря 2026
 
-Тестовые версии (не опубликованы в My Store):
+Предыдущие тестовые SHA для воспроизводимости стенда (рабочий релиз 1.7.9 / 0.1.24 доставляется через My Store):
 - HDRezka 1.7.9-shadow: `9f71b469b3e5bcff1055d7198b2d4fa4b63d292c` — https://cdn.jsdelivr.net/gh/Alexgood321/lampa-hdrezka@9f71b469b3e5bcff1055d7198b2d4fa4b63d292c/rezka.js
 - Sync Pro 0.1.24-shadow: `03f4eca1c8461b58e6fc78e1a076ac0996717470` — https://cdn.jsdelivr.net/gh/Alexgood321/lampa-sync-pro@03f4eca1c8461b58e6fc78e1a076ac0996717470/lampa-sync-pro.js
 
-Порядок установки не важен; проверять на изолированном тестовом клиенте, не распространяя список расширений через CUB/My Store на остальные устройства. Не устанавливать поверх одновременно запущенных старых копий. Сохранить текущие настройки и авторизацию; не очищать localStorage/IndexedDB. После смены ссылок перезапустить Lampa. В настройках Sync Pro включить «HDRezka: диагностика SHADOW» (по умолчанию отключено).
+После штатного обновления обоих плагинов в My Store проверять диагностику только на выбранном устройстве; на остальных оставить SHADOW выключенным. Не устанавливать поверх одновременно запущенных старых копий. Сохранить текущие настройки и авторизацию; не очищать localStorage/IndexedDB. После смены ссылок перезапустить Lampa. В настройках Sync Pro включить «HDRezka: диагностика SHADOW» (по умолчанию отключено).
 
 Проверить:
 1. Открыть HDRezka из обычной TMDB-карточки, выбрать сезон/серию/озвучку, начать воспроизведение во встроенном плеере. Через меню «HDRezka: отчёт диагностики» проверить start_signal и observed_timecode, ID провайдера и кандидаты media_key/episode_key. Последние **не являются доказательством** канонического соответствия: mapping=unverified всегда, contract_shape — только проверка формата.
