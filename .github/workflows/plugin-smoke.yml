@@ -55,9 +55,24 @@ jobs:
       - name: NUM regression and source overlay
         working-directory: .num-hdrezka-fixture
         run: node tests/num-series-smoke.cjs
+      - name: Checkout rollback Sync Pro 0.1.24
+        uses: actions/checkout@v4
+        with:
+          ref: 055f3b52e84ac38d6e2b42df17cf84d6a95d677d
+          path: .sync-rollback-fixture
+          persist-credentials: false
+      - name: Checkout rollback HDRezka 1.7.10
+        uses: actions/checkout@v4
+        with:
+          repository: Alexgood321/lampa-hdrezka
+          ref: f1087433c98b861104ab2b7e7590cc01f906ddeb
+          path: .hdrezka-rollback-fixture
+          persist-credentials: false
       - name: HDRezka cross-plugin SHADOW lifecycle
         env:
           HDREZKA_JS: .hdrezka-shadow-fixture/rezka.js
+          OLD_SYNC_JS: .sync-rollback-fixture/lampa-sync-pro.js
+          OLD_HDREZKA_JS: .hdrezka-rollback-fixture/rezka.js
         run: |
           node --check "$HDREZKA_JS"
           node --test tests/hdrezka_shadow_integration.js
