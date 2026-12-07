@@ -11,18 +11,19 @@ assert.ok(hd.includes('    bootstrap();\n})();'));
 const hdSource=hd.replace('    bootstrap();\n})();',
   '    window.__prepareHdrezka=rezkaShadowPrepare;window.__launchHdrezka=rezkaWatchLaunch;window.__installHdrezka=rezkaWatchInstall;\n})();');
 
-function harness({enabled=true,loadHdFirst=false,writer=false,saved=null,installLegacy=false}={}){
+function harness({enabled=true,loadHdFirst=false,writer=false,saved=null,installLegacy=false,deviceOverride=null,remote=null}={}){
   const settings={},local={},requests=[],events=[],notices=[];
   const storage={lsp_hdrezka_shadow:enabled,rezka_domain:'https://rezka.example.invalid/',rezka_bridge_url:'https://bridge.example.invalid',rezka_bridge_token:'a'.repeat(64)};
   const user='11111111-1111-4111-8111-111111111111';
-  const device='22222222-2222-4222-8222-222222222222';
+  const device=deviceOverride||'22222222-2222-4222-8222-222222222222';
   let clock=1000000,rev=0,random=0;
   let pushFailure=null,persistenceFailure=false;
   const attempts=[];
   local.lampa_sync_pro_local_v1=JSON.stringify({schema:1,userId:user,deviceId:device,
     auth:{access_token:'synthetic-jwt',refresh_token:'synthetic-refresh',expires_at:999999999,email:'test@example.invalid'},
-    seq:0,revision:0,outbox:[],snapshot:null});
+    seq:0,revision:0,outbox:[],snapshot:null,pilotBinding:writer?{owner:user,device,backupWaived:true}:null});
   if(saved){local.lampa_sync_pro_local_v1=saved;const x=JSON.parse(saved);rev=x.revision;random=1000;}
+  if(remote)rev=remote.revision;
   function bus(){const m={};return{follow(k,fn){(m[k]|| (m[k]=[])).push(fn);},
     remove(k,fn){m[k]=(m[k]||[]).filter(f=>f!==fn);},
     emit(k,e){(m[k]||[]).slice().forEach(fn=>fn(e));},count(k){return(m[k]||[]).length;}};}
@@ -32,7 +33,7 @@ function harness({enabled=true,loadHdFirst=false,writer=false,saved=null,install
   XHR.prototype.setRequestHeader=function(k,v){this.headers[k]=v;};
   XHR.prototype.send=function(body){
     requests.push(this.url);let response={status:'ok'};
-    if(this.url.includes('lsp_sync_snapshot'))response={status:'ok',revision:rev,watch_state:[],source_progress:[],resume_pointers:[]};
+    if(this.url.includes('lsp_sync_snapshot'))response=remote?{...remote,revision:rev}:{status:'ok',revision:rev,watch_state:[],source_progress:[],resume_pointers:[]};
     if(this.url.includes('lsp_sync_push')){
       const batch=JSON.parse(body).p_events;attempts.push(batch);
       if(pushFailure){const err=pushFailure;pushFailure=null;if(err==='network'){this.onerror();return;}
@@ -53,8 +54,7 @@ function harness({enabled=true,loadHdFirst=false,writer=false,saved=null,install
       Noty:{show(t){notices.push(String(t));}}}});
   context.window=context;
   function run(src){return vm.runInContext(src,context,{timeout:5000});}
-  const runtime=writer?sync.replace('var HDREZKA_PILOT_WRITE_ENABLED = false;','var HDREZKA_PILOT_WRITE_ENABLED = true;'):sync;
-  if(writer)assert.notEqual(runtime,sync,'test-only writer unlock must match exactly');
+  const runtime=sync; // exercise the unmodified release runtime against fake XHR only
   if(loadHdFirst){run(hdSource);if(installLegacy)run('__installHdrezka()');run(runtime);}else{run(runtime);run(hdSource);if(installLegacy)run('__installHdrezka()');}
   function prepare(overrides='{}',info='{}',season='{}',episode='{}'){
     return run('(()=>{const play={url:"https://cdn.example.invalid/secret"};'+
@@ -217,7 +217,7 @@ test('locked branch cannot enqueue HDRezka even after explicit local approval',(
   assert.equal(h.api().status().queued,0);assert.equal(h.events.length,0);
   assert.equal(h.report().preview.production_write,false);
 });
-test('CI-only writer commits one atomic paired start and final native checkpoint; external does not write',()=>{
+test('Opt-in writer commits one atomic paired start and final native checkpoint; external does not write',()=>{
   const h=harness({writer:true});approve(h);finishNative(h);
   assert.equal(h.api().status().queued,2);
   const saved=JSON.parse(h.local.lampa_sync_pro_local_v1);
@@ -337,4 +337,39 @@ test('actual two-plugin ownership handshake suppresses Netlify only for claimed 
   h.player.emit('create',{data:ext});h.player.emit('external',ext);
   assert.equal(h.requests.filter(x=>x.includes('/v1/watch/progress')).length,before+1);
  }
+});
+
+test('real release runtime requires explicit opt-in and approval; disable drains and survives reboot',()=>{
+ const h=harness();approve(h);finishNative(h);assert.equal(h.api().status().queued,0);
+ let dialog;h.context.Lampa.Select={show(o){dialog=o;}};
+ h.settings.lsp_hdrezka_pilot.onChange();dialog.onSelect(dialog.items.find(x=>x.mode==='on'));
+ assert.equal(h.api().status().hdrezkaPilot,true);
+ finishNative(h);assert.equal(h.api().status().queued,2);h.api().sync();
+ h.settings.lsp_hdrezka_pilot.onChange();dialog.onSelect(dialog.items.find(x=>x.mode==='off'));
+ assert.equal(h.api().status().hdrezkaPilot,false);
+ const restarted=harness({saved:h.local.lampa_sync_pro_local_v1});
+ assert.equal(restarted.api().status().hdrezkaPilot,false);
+ finishNative(restarted);assert.equal(restarted.api().status().queued,0);
+});
+test('operator approval persists only on the same account/device, never follows the saved tuple to another device',()=>{
+ const h=harness({writer:true});approve(h);
+ const saved=JSON.parse(h.local.lampa_sync_pro_local_v1);
+ const same=harness({saved:JSON.stringify(saved)});finishNative(same);assert.equal(same.api().status().queued,2);
+ const other=harness({saved:JSON.stringify({...saved,deviceId:'33333333-3333-4333-8333-333333333333'})});
+ assert.equal(other.api().status().hdrezkaPilot,false);finishNative(other);
+ assert.equal(other.api().status().queued,0);
+});
+test('second device reads exact HDRezka cloud checkpoint without acquiring write permission',()=>{
+ const a=harness({writer:true});approve(a);finishNative(a,75);a.api().sync();
+ const e=a.events.at(-1),source_key='hdrezka:777:31:98:4';
+ const remote={status:'ok',revision:2,
+  watch_state:[{media_key:e.media_key,episode_key:e.episode_key,state:'in_progress',deleted:false,updated_revision:2}],
+  source_progress:[{media_key:e.media_key,episode_key:e.episode_key,source_key,source_kind:'hdrezka',
+    source_recipe:e.source_recipe,position_seconds:e.position_seconds,duration_seconds:e.duration_seconds,deleted:false,updated_revision:2}],
+  resume_pointers:[{media_key:e.media_key,episode_key:e.episode_key,source_key,updated_revision:2}]};
+ const b=harness({writer:false,deviceOverride:'33333333-3333-4333-8333-333333333333',remote});
+ const r=b.api().getResume(e.media_key);assert.equal(r.position_seconds,75);assert.equal(r.source_recipe.translator_id,'4');
+ assert.equal(b.api().status().hdrezkaPilot,false);finishNative(b);assert.equal(b.api().status().queued,0);
+ assert.equal(b.api().markEpisode(e.media_key,e.episode_key,false),true);
+ assert.equal(b.api().getResume(e.media_key),null);
 });
