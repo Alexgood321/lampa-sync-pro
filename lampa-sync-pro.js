@@ -284,8 +284,8 @@ function selectResume(snapshot,media,approval,owner,device){
       if(!loaded||!state.auth||!validUUID(state.userId)||!validUUID(state.deviceId))return done(false);
       if(on&&activeCloud())return done(false);
       pilotBinding=on?{owner:state.userId,device:state.deviceId,backupWaived:true}:null;
-      if(on)L.Storage.set('lsp_hdrezka_shadow',true);
-      persistRecoveredQueue(function(err){if(err&&on)pilotBinding=null;done(!err);});
+      if(on){L.Storage.set('lsp_hdrezka_shadow',true);restoreApproval();}
+      persistRecoveredQueue(function(err){if(err&&on){pilotBinding=null;save();}done(!err);});
     }
     function restoreApproval(){approval=pilotApproval;}
     function marked(data){return !!data && Object.prototype.hasOwnProperty.call(data,MARK);}
@@ -324,7 +324,7 @@ function selectResume(snapshot,media,approval,owner,device){
         ctx.owner===state.userId && ctx.device===state.deviceId;
     }
     function eligible(ctx){
-      return pilotEnabled() && alive(ctx) && !!approval &&
+      return pilotEnabled() && !recoveryWritePending && alive(ctx) && !!approval &&
         option('capture',true) && !!state.auth && ctx.shape &&
         state.outbox.length<=598 && hdrezkaQuarantine.length<100 &&
         pilotCore.matchesApproval({media_key:ctx.candidate.media_key,episode_key:ctx.candidate.episode_key,
@@ -1457,7 +1457,7 @@ function selectResume(snapshot,media,approval,owner,device){
     });
   }
   function flushQueue(done,owner,recoveryCount,revisionRetries) {
-    if (owner !== state.userId) return done(new Error('account_changed'));
+    if (STOPPED || owner !== state.userId) return done(new Error('account_changed'));
     if (recoveryWritePending) return persistRecoveredQueue(function(err){
       if(err)return done(err);
       flushQueue(done,owner,recoveryCount,revisionRetries);
@@ -3184,7 +3184,8 @@ function selectResume(snapshot,media,approval,owner,device){
     L.SettingsApi.addParam({component:'lampa_sync_pro',
       param:{name:'lsp_hdrezka_shadow',type:'trigger',default:false},
       field:{name:'HDRezka: диагностика SHADOW',description:'Только локальная проверка событий, без записи в облако'},
-      onChange:function(v){L.Storage.set('lsp_hdrezka_shadow',v===true||v==='true');hdrezkaShadow.drain();}});
+      onChange:function(v){var on=v===true||v==='true';L.Storage.set('lsp_hdrezka_shadow',on);
+        if(!on){pilotBinding=null;save();}hdrezkaShadow.drain();if(on)hdrezkaShadow.restoreApproval();}});
     button('lsp_hdrezka_pilot','HDRezka: режим PILOT','По умолчанию выключен. Только подтверждённая серия и встроенный плеер',function(){
       if(!L.Select||typeof L.Select.show!=='function')return note('Меню недоступно');
       L.Select.show({title:'HDRezka: пилот на этом устройстве',items:[
@@ -3312,7 +3313,8 @@ function selectResume(snapshot,media,approval,owner,device){
   }
   win.plugin_lampa_sync_pro_destroy=destroy;
   win.LampaSyncPro={status:status,sync:function(){sync(true);},destroy:destroy,
-    getResume:function(card){return findCachedResume(typeof card==='string'?card:mediaKey(card));},
+    getResume:function(card){var key=typeof card==='string'?card:mediaKey(card),rec=findCachedResume(key);
+      return rec&&rec.source_kind==='hdrezka'?hdrezkaShadow.resumeRecord(key,rec):rec;},
     getEpisodeState:getEpisodeState,markEpisode:markEpisode,onChange:onStateChange,
     importLegacy:importLegacyHistory,hdrezkaShadow:hdrezkaShadow.api};
   if (win.appready) boot();
