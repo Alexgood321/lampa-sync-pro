@@ -30,4 +30,23 @@ Use version/capability negotiation independent of load order. Correlate a one-sh
 
 ## Gate status
 
-Repository rollback branches created and verified. Existing CI baseline identified. Phase A is isolated in a draft branch. Protected data backup, integration wiring, real device validation, migration and production publication remain pending. No production data changes are authorized by this draft.
+Repository rollback branches created and verified. Existing CI baseline identified. Phase A and SHADOW wiring are implemented in isolated draft branches. Protected data backup, canonical identity evidence, real device validation, pilot writes, migration and production publication remain pending. No production data changes are authorized by this draft.
+
+## SHADOW: стендовая проверка 7 декабря 2026
+
+Тестовые версии (не опубликованы в My Store):
+- HDRezka 1.7.9-shadow: `9f71b469b3e5bcff1055d7198b2d4fa4b63d292c` — https://cdn.jsdelivr.net/gh/Alexgood321/lampa-hdrezka@9f71b469b3e5bcff1055d7198b2d4fa4b63d292c/rezka.js
+- Sync Pro 0.1.24-shadow: `03f4eca1c8461b58e6fc78e1a076ac0996717470` — https://cdn.jsdelivr.net/gh/Alexgood321/lampa-sync-pro@03f4eca1c8461b58e6fc78e1a076ac0996717470/lampa-sync-pro.js
+
+Порядок установки не важен; проверять на изолированном тестовом клиенте, не распространяя список расширений через CUB/My Store на остальные устройства. Не устанавливать поверх одновременно запущенных старых копий. Сохранить текущие настройки и авторизацию; не очищать localStorage/IndexedDB. После смены ссылок перезапустить Lampa. В настройках Sync Pro включить «HDRezka: диагностика SHADOW» (по умолчанию отключено).
+
+Проверить:
+1. Открыть HDRezka из обычной TMDB-карточки, выбрать сезон/серию/озвучку, начать воспроизведение во встроенном плеере. Через меню «HDRezka: отчёт диагностики» проверить start_signal и observed_timecode, ID провайдера и кандидаты media_key/episode_key. Последние **не являются доказательством** канонического соответствия: mapping=unverified всегда, contract_shape — только проверка формата.
+2. Запустить через внешний плеер. Ожидается external_handoff; отсутствие timecode не является ошибкой. Не считать сам факт передачи плееру просмотром.
+3. Открыть другой эпизод/перевод и затем Torrent/Lampac. Проверить, что события не смешиваются. При неразрешимом названии сезона/серии canonical candidate пустой, а не заменяется ID провайдера.
+4. Отключить диагностику: отчёт очищается, исходная работа HDRezka остаётся. SHADOW не создаёт событий HDRezka в CUB/Supabase и не добавляет отдельные HTTP-запросы; старый механизм Netlify продолжает работать как прежде, обычный Sync Pro — тоже.
+5. Если тестовый WebView ведёт себя иначе, снять только локальный отчёт без URL потоков, токенов, аккаунтов или паролей. Не включать PILOT.
+
+Откат тестового клиента: отключить диагностику, вернуть исходные неизменяемые ссылки HDRezka https://cdn.jsdelivr.net/gh/Alexgood321/lampa-hdrezka@4a735638fb1971cf287326816eaff8e14777d4b9/rezka.js и Sync Pro https://cdn.jsdelivr.net/gh/Alexgood321/lampa-sync-pro@8eaa7c2589064a04e503e17b9069c4ef8ccfc69d/lampa-sync-pro.js, полностью перезапустить Lampa. Не удалять данные синхронизации и учётные записи.
+
+Стендовые тесты используют обе реальные версии JS с симулированными Lampa events, а также исходные регрессии. Это не E2E на реальном устройстве. Серверный деплой не требуется, миграций/новых API для режима SHADOW нет. Для PILOT отдельные блокирующие условия: защищённая резервная копия, доказанная идентификация контента, изоляция очереди при ошибке записи и совместимое восстановление просмотра.
