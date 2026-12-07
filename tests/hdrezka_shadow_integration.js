@@ -260,3 +260,16 @@ test('local reset blocks new pair; account logout cannot erase unsent native pai
   h.settings.lsp_logout.onChange();assert.equal(h.api().status().authenticated,true);
   assert.equal(h.api().status().queued,2);
 });
+
+test('damaged first session cannot quarantine the next independent intact pair',()=>{
+  const h=harness({writer:true});approve(h);finishNative(h);finishNative(h,70);
+  const x=JSON.parse(h.local.lampa_sync_pro_local_v1);
+  assert.equal(x.outbox.length,4);
+  const valid=x.outbox.slice(2).map(e=>e.event_id);
+  x.outbox.splice(1,1);
+  const restarted=harness({writer:true,saved:JSON.stringify(x)});
+  restarted.api().sync();
+  assert.equal(restarted.api().status().queued,0);
+  assert.equal(restarted.api().status().hdrezkaQuarantined,1);
+  assert.deepEqual(restarted.attempts[0].map(e=>e.event_id),valid);
+});
