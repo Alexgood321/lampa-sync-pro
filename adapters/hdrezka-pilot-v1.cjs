@@ -69,7 +69,7 @@ function planBatch(queue,device,currentRevision){
   if(!Array.isArray(queue)||!uuid(device)||!rev(currentRevision))
     return {ok:false,reason:'queue_identity'};
   const batch=[],quarantine=[],remaining=[];
-  const ids=new Set();
+  const ids=new Set(), rejectedSessions=new Set();
   let prev=0,bytes=2,stopped=false;
   for(const e of queue){
     if(!e||!uuid(e.event_id)||e.device_id!==device||!seq(e.device_seq)||
@@ -79,7 +79,13 @@ function planBatch(queue,device,currentRevision){
     if(stopped){remaining.push(e);continue;}
     if(e.source_kind==='hdrezka'){
       const v=preflight(e,device,currentRevision);
-      if(!v.ok){quarantine.push({event:e,reason:v.reason});continue;}
+      if(!v.ok){
+        if(uuid(e.playback_session_id))rejectedSessions.add(e.playback_session_id);
+        quarantine.push({event:e,reason:v.reason});continue;
+      }
+      if(rejectedSessions.has(e.playback_session_id)){
+        quarantine.push({event:e,reason:'rejected_session'});continue;
+      }
     }
     // jsonb::text inserts spaces; conservative headroom below server 100000.
     let size;
