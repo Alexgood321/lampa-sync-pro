@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.25-pilot-preview | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.26-pilot-writer-preview | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,8 +12,10 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.25';
-  var CHANNEL = 'pilot-preview';
+  var VERSION = '0.1.26';
+  var CHANNEL = 'pilot-writer-preview';
+  // Compile-time lock: only the disposable CI harness enables this writer.
+  var HDREZKA_PILOT_WRITE_ENABLED = false;
   var BASE = 'https://kkrmivgrnfqauvplccqm.supabase.co';
   var KEY = 'sb_publishable_mpmJzdr8DZM4kukXPAdKmw_6YDWl2VH';
   var STORE_KEY = 'lampa_sync_pro_local_v1';
@@ -23,6 +25,7 @@
   var networkBusy = false, refreshing = false, refreshWaiters = [];
   var lastSuccessfulSync = 0;
   var recoveryWritePending = false;
+  var hdrezkaQuarantine = [];
   var retryAfter = 0, active = null, staged = null, currentFull = null;
   var lastTorrent = null, torrPoll = null, torrStatus = 'not_checked';
   var torrentResumeJob = null, torrentFocusJob = null;
@@ -325,6 +328,11 @@ function selectResume(snapshot,media,approval,owner,device){
         if(enabled())inc('unmatched');return true;
       }
       running.phase=external?'external':'started';
+      running.baseRevision=state.revision;
+      running.writeEligible=HDREZKA_PILOT_WRITE_ENABLED && !external && !!approval &&
+        option('capture',true) && !!state.auth && running.shape &&
+        pilotCore.matchesApproval({media_key:running.candidate.media_key,episode_key:running.candidate.episode_key,
+          source_recipe:running.candidate.source_recipe},approval,state.userId,state.deviceId);
       preview=null;
       inc(external?'external_handoff':'start_signal');
       // Record only metadata and whether the v1 envelope is well-formed.
@@ -356,7 +364,7 @@ function selectResume(snapshot,media,approval,owner,device){
       return true;
     }
     function close(){
-      if(blocked&&alive(running)){inc('closed');if(last){last.phase='closed';if(running.observed)previewEvent(running,'stopped',last.position_seconds,last.duration_seconds);}}
+      if(blocked&&alive(running)){inc('closed');if(last){last.phase='closed';if(running.observed){previewEvent(running,'stopped',last.position_seconds,last.duration_seconds);queueConfirmed(running,last.position_seconds,last.duration_seconds);}}}
       running=null;blocked=false;
     }
     // The following rehearsal never sends RPCs or alters state.outbox.
@@ -393,6 +401,51 @@ function selectResume(snapshot,media,approval,owner,device){
         reason:result.reason||(accepted||deferred?'':'quarantined'),
         kind:kind,position_seconds:p,duration_seconds:d,production_write:false};
     }
+    // First pilot sends a pair only after confirmed native playback ends.
+    // Same captured base revision and session, atomic server transaction.
+    function queueConfirmed(ctx,p,d){
+      if(!HDREZKA_PILOT_WRITE_ENABLED||!ctx.writeEligible||!alive(ctx)||!state.auth||
+        !approval||!option('capture',true)||!validUUID(state.deviceId)||
+        !isSafeSeq(ctx.baseRevision)||ctx.baseRevision>state.revision||
+        p<=0||d<=0||state.outbox.length>598||hdrezkaQuarantine.length>=100||
+        !isSafeSeq(state.seq+2))return false;
+      var c=ctx.candidate;
+      var gate={mode:'PILOT',backupVerified:true,compatibleReadersVerified:true,queueVerified:true,
+        owner:state.userId,device:state.deviceId};
+      // Readiness flags are reachable only in the CI-enabled build, not in
+      // published or ordinary test branches. Never infer approval from a title.
+      var finalKind=d>=60&&p/d>=0.9?'completed':'stopped';
+      function make(kind,position,duration,offset){
+        var input={schema:1,kind:kind,media_key:c.media_key,episode_key:c.episode_key,
+          source_recipe:c.source_recipe,position_seconds:position,duration_seconds:duration,external:false};
+        var a=pilotCore.admit(input,approval,gate);
+        if(!a.ok)return null;
+        var e=Object.assign({},a.event,{event_id:uuid(),device_id:state.deviceId,
+          device_seq:state.seq+offset,base_revision:ctx.baseRevision,playback_session_id:ctx.id});
+        return pilotCore.preflight(e,state.deviceId,state.revision).ok?e:null;
+      }
+      var start=make('started',0,0,1),finish=make(finalKind,p,d,2);
+      if(!start||!finish||start.event_id===finish.event_id)return false;
+      // Do not recreate an episode after a locally queued manual reset.
+      if(state.outbox.some(function(e){return e.media_key===c.media_key&&e.episode_key===c.episode_key&&
+        (e.kind==='marked_unwatched'||e.kind==='deleted');}))return false;
+      state.seq+=2;state.outbox.push(start,finish);
+      inc('pilot_pairs_queued');
+      recoveryWritePending=true;
+      save();scheduleSync();
+      return true;
+    }
+    function preflightPair(pair){
+      if(!Array.isArray(pair)||pair.length!==2)return false;
+      var a=pair[0],b=pair[1];
+      if(!pilotCore.preflight(a,state.deviceId,state.revision).ok||
+         !pilotCore.preflight(b,state.deviceId,state.revision).ok)return false;
+      return a.kind==='started'&&(b.kind==='stopped'||b.kind==='completed')&&
+        a.playback_session_id===b.playback_session_id&&a.media_key===b.media_key&&
+        a.episode_key===b.episode_key&&a.base_revision===b.base_revision&&
+        a.device_seq+1===b.device_seq&&a.event_id!==b.event_id&&
+        JSON.stringify(a.source_recipe)===JSON.stringify(b.source_recipe);
+    }
     function resumeRecord(key,record){
       if(!enabled()||!approval||!record||record.source_kind!=='hdrezka'||
         !Number.isSafeInteger(record.revision)||record.revision<1||
@@ -407,14 +460,14 @@ function selectResume(snapshot,media,approval,owner,device){
       var copy=null;if(last){copy={};for(k in last)if(Object.prototype.hasOwnProperty.call(last,k))copy[k]=last[k];}
       return {schema:1,mode:enabled()?'SHADOW':'LEGACY',counts:c,last:copy,preview:preview?Object.assign({},preview):null};
     }
-    return {api:{version:1,prepare:prepare,report:report},approveLast:approveLast,resumeRecord:resumeRecord,clear:clear,create:create,
+    return {api:{version:1,prepare:prepare,report:report},approveLast:approveLast,resumeRecord:resumeRecord,preflightPair:preflightPair,clear:clear,create:create,
       start:start,time:time,close:close,marked:marked,blocked:function(){return blocked;}};
   })();
 
   function snapshotState() {
     return { schema: 1, userId: state.userId, auth: state.auth, deviceId: state.deviceId,
       seq: state.seq, revision: state.revision, snapshot: state.snapshot,
-      outbox: state.outbox.slice(), lastTorrent: state.lastTorrent, lastPlayback:state.lastPlayback };
+      outbox: state.outbox.slice(), hdrezkaQuarantine:hdrezkaQuarantine.slice(), lastTorrent: state.lastTorrent, lastPlayback:state.lastPlayback };
   }
   function fallbackLoad(cb) {
     storageMode = 'localstorage';
@@ -481,6 +534,7 @@ function selectResume(snapshot,media,approval,owner,device){
     state.outbox = Array.isArray(s.outbox) ? s.outbox.filter(function (e) {
       return e && e.schema === 1 && validUUID(e.event_id) && validUUID(e.device_id);
     }).slice(-750) : [];
+    hdrezkaQuarantine=Array.isArray(s.hdrezkaQuarantine)?s.hdrezkaQuarantine.slice():[];
     state.outbox.forEach(function(e) {
       var seq=Number(e.device_seq);
       if(isSafeSeq(seq) && seq>state.seq)state.seq=seq;
@@ -521,7 +575,8 @@ function selectResume(snapshot,media,approval,owner,device){
   function storeAuth(data) {
     if (!data || !data.access_token || !data.refresh_token || !data.user || !validUUID(data.user.id)) return false;
     var user = str(data.user.id);
-    if(state.userId!==user)hdrezkaShadow.clear();
+    if(state.userId&&state.userId!==user&&hasPendingHdrezka()){note('Сначала синхронизируйте очередь HDRezka');return false;}
+    if(state.userId!==user){hdrezkaShadow.clear();hdrezkaQuarantine=[];}
     if (state.userId && state.userId !== user) {
       realtimeStop();
       state.revision = 0;
@@ -683,7 +738,8 @@ function selectResume(snapshot,media,approval,owner,device){
     });
   }
   function logout() {
-    hdrezkaShadow.clear();
+    if(hasPendingHdrezka()){note('Сначала синхронизируйте очередь HDRezka');return;}
+    hdrezkaShadow.clear();hdrezkaQuarantine=[];
     finishResumeLoading();
     realtimeStop();
     stopOnlineResume();
@@ -1305,6 +1361,21 @@ function selectResume(snapshot,media,approval,owner,device){
       done(err,data);
     });
   }
+  function hasPendingHdrezka(){
+    return state.outbox.some(function(e){return e&&e.source_kind==='hdrezka';});
+  }
+  function quarantineHdrezka(batch,reason,done,owner,recoveryCount,revisionRetries){
+    // Isolate only positively identified HDRezka events at the queue head.
+    // Do not retry them after a higher device sequence has been committed.
+    if(!batch.length||batch.some(function(e,i){return e!==state.outbox[i]||e.source_kind!=='hdrezka';})||
+      hdrezkaQuarantine.length+batch.length>100)return done(new Error('hdrezka_quarantine_full'));
+    hdrezkaQuarantine=hdrezkaQuarantine.concat(batch.map(function(e){return {event:e,reason:reason};}));
+    state.outbox.splice(0,batch.length);
+    persistRecoveredQueue(function(err){
+      if(err)return done(err);
+      flushQueue(done,owner,recoveryCount,revisionRetries);
+    });
+  }
   function flushQueue(done,owner,recoveryCount,revisionRetries) {
     if (owner !== state.userId) return done(new Error('account_changed'));
     if (recoveryWritePending) return persistRecoveredQueue(function(err){
@@ -1313,6 +1384,27 @@ function selectResume(snapshot,media,approval,owner,device){
     });
     if (!state.outbox.length) return done(null);
     var batch = state.outbox.slice(0,50);
+    var hdIndex=batch.findIndex(function(e){return e.source_kind==='hdrezka';});
+    var hdBatch=hdIndex===0;
+    if(hdIndex>0)batch=batch.slice(0,hdIndex);
+    if(hdBatch){
+      // A paired start/checkpoint must stay together, never share a legacy batch.
+      if(!HDREZKA_PILOT_WRITE_ENABLED)return done(new Error('hdrezka_writer_locked'));
+      batch=state.outbox.slice(0,2);
+      if(batch.length===2&&batch[1].source_kind!=='hdrezka')batch=batch.slice(0,1);
+      if(!hdrezkaShadow.preflightPair(batch))
+        return quarantineHdrezka(batch,'invalid_hdrezka_pair',done,owner,recoveryCount,revisionRetries);
+      // Persist the IDs before the first network attempt; retry the same IDs.
+      if(!recoveryWritePending){
+        return persistRecoveredQueue(function(err){
+          if(err)return done(err);
+          sendBatch();
+        });
+      }
+    }
+    sendBatch();
+    function sendBatch(){
+    if(STOPPED||owner!==state.userId)return done(new Error('account_changed'));
     var base = state.revision;
     rpc('lsp_sync_push',{p_events:batch,p_expected_revision:base},function(err,data) {
       if (owner !== state.userId) return done(new Error('account_changed'));
@@ -1327,6 +1419,10 @@ function selectResume(snapshot,media,approval,owner,device){
           flushQueue(done,owner,(recoveryCount||0)+1,revisionRetries||0);
         });
       }
+      if(hdBatch&&err&&err.code==='P0001'&&
+        ['invalid_event_schema','invalid_media_identity','invalid_playback_data',
+         'invalid_hdrezka_recipe','unexpected_hdrezka_fields','unsupported_source'].indexOf(err.serverMessage)>=0)
+        return quarantineHdrezka(batch,err.serverMessage,done,owner,recoveryCount,revisionRetries);
       if (err) return done(err);
       if (!data) return done(new Error('empty_push_response'));
       if (data.status==='conflict') {
@@ -1337,6 +1433,10 @@ function selectResume(snapshot,media,approval,owner,device){
         // Deliberately preserve each event's original base_revision.
       }
       if (data.status!=='ok') return done(new Error('unexpected_push_response'));
+      if(hdBatch&&(!Number.isSafeInteger(data.revision)||data.revision<base||
+        ![data.accepted,data.duplicates,data.ignored].every(function(n){return Number.isSafeInteger(n)&&n>=0;})||
+        data.accepted+data.duplicates+data.ignored!==batch.length))
+        return done(new Error('hdrezka_invalid_ack'));
       if (number(data.ignored)>0) note('Часть устаревших изменений пропущена: ' + data.ignored);
       state.outbox.splice(0,batch.length);
       state.revision = Math.max(0,Math.floor(number(data.revision)));
@@ -1344,6 +1444,7 @@ function selectResume(snapshot,media,approval,owner,device){
       save();
       flushQueue(done,owner,recoveryCount||0,0);
     });
+    }
   }
   function sync(userInitiated, skipTorrRead) {
     if (STOPPED || !loaded || !state.auth) {
@@ -2880,7 +2981,7 @@ function selectResume(snapshot,media,approval,owner,device){
   function status() {
     return {version:VERSION,ready:loaded,authenticated:!!state.auth,
       email:state.auth && state.auth.email || '',revision:state.revision,
-      queued:state.outbox.length,device:state.deviceId,storage:storageMode,
+      queued:state.outbox.length,hdrezkaQuarantined:hdrezkaQuarantine.length,device:state.deviceId,storage:storageMode,
       capture:option('capture',true),autoNextComplete:option('auto_next_complete',true),
       platform:detectedPlatform(),player:devicePlayer(),
       busy:networkBusy,torrserver:torrStatus,
