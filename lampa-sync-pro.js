@@ -144,29 +144,29 @@ function validate(input) {
       try {
         // Canonical identity is an unverified candidate, never a proven mapping.
         if(!exact(candidate,['schema','media_key','episode_key','source_recipe']) ||
-          candidate.schema!==1) {inc('invalid');return null;}
+          candidate.schema!==1) {inc('invalid');return 'invalid';}
         var r=candidate.source_recipe;
         if(!exact(r,RECIPE) || !matches(ID,r.film_id) ||
           !matches(ZERO_ID,r.season_id) || !matches(ZERO_ID,r.episode_id) ||
           !matches(ZERO_ID,r.translator_id) || typeof r.voice_label!=='string' ||
           r.voice_label.length>100 || /[\x00-\x1f\x7f]/.test(r.voice_label) ||
           /(?:https?:\/\/|magnet:|bearer\s)/i.test(r.voice_label)){
-          inc('invalid');return null;
+          inc('invalid');return 'invalid';
         }
         var media=candidate.media_key, ep=candidate.episode_key;
         if(typeof media!=='string'||typeof ep!=='string'||
           (media!==''&&!matches(MEDIA,media))||
-          (ep!==''&&ep!=='movie'&&!matches(EPISODE,ep))){inc('invalid');return null;}
+          (ep!==''&&ep!=='movie'&&!matches(EPISODE,ep))){inc('invalid');return 'invalid';}
         var recipe={film_id:r.film_id,season_id:r.season_id,episode_id:r.episode_id,
           translator_id:r.translator_id,voice_label:r.voice_label};
         var shape=validate({schema:1,kind:'started',media_key:media,episode_key:ep,
           source_recipe:recipe,position_seconds:0,duration_seconds:0,external:false});
-        var id=uuid();if(!id){inc('invalid');return null;}
+        var id=uuid();if(!id){inc('invalid');return 'invalid';}
         pending={id:id,at:Date.now(),owner:state.userId,device:state.deviceId,
           candidate:{media_key:media,episode_key:ep,source_recipe:recipe},
           shape:shape.ok,phase:'prepared'};
         inc('prepared');return id;
-      }catch(ignore){inc('invalid');return null;}
+      }catch(ignore){inc('invalid');return 'invalid';}
     }
     function alive(ctx) {
       return !!ctx && enabled() && ctx.owner===state.userId && ctx.device===state.deviceId;
