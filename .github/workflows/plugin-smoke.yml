@@ -5,11 +5,13 @@ on:
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'
+      - 'adapters/**'
       - '.github/workflows/plugin-smoke.yml'
   pull_request:
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'
+      - 'adapters/**'
       - '.github/workflows/plugin-smoke.yml'
 
 permissions:
@@ -26,6 +28,8 @@ jobs:
           node-version: '22'
       - name: Syntax
         run: node --check lampa-sync-pro.js
+      - name: HDRezka v1 contract (isolated)
+        run: node --test tests/hdrezka_contract_smoke.js
       - name: Auth / offline / capture
         run: node tests/plugin_smoke.js
       - name: Cloud card and TorrServer resume
