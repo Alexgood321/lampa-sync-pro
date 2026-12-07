@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.26-pilot-writer-preview | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.27-pilot-writer-preview | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.26';
+  var VERSION = '0.1.27';
   var CHANNEL = 'pilot-writer-preview';
   // Compile-time lock: only the disposable CI harness enables this writer.
   var HDREZKA_PILOT_WRITE_ENABLED = false;
@@ -333,6 +333,7 @@ function selectResume(snapshot,media,approval,owner,device){
         option('capture',true) && !!state.auth && running.shape &&
         pilotCore.matchesApproval({media_key:running.candidate.media_key,episode_key:running.candidate.episode_key,
           source_recipe:running.candidate.source_recipe},approval,state.userId,state.deviceId);
+      running.nextCheckpoint=Date.now()+20000;
       preview=null;
       inc(external?'external_handoff':'start_signal');
       // Record only metadata and whether the v1 envelope is well-formed.
@@ -361,10 +362,18 @@ function selectResume(snapshot,media,approval,owner,device){
         running.previewAt=Date.now();previewEvent(running,'progress',p,d);
       }
       if(!running.complete&&d>=60&&p/d>=0.9){running.complete=true;inc('threshold_observed');}
+      if(Date.now()>=running.nextCheckpoint)checkpointNative('progress');
       return true;
     }
+    function checkpointNative(kind){
+      if(!blocked||!alive(running)||running.phase!=='started'||!running.observed||!last)return;
+      running.nextCheckpoint=Date.now()+20000;
+      queueConfirmed(running,last.position_seconds,last.duration_seconds,kind);
+    }
     function close(){
-      if(blocked&&alive(running)){inc('closed');if(last){last.phase='closed';if(running.observed){previewEvent(running,'stopped',last.position_seconds,last.duration_seconds);queueConfirmed(running,last.position_seconds,last.duration_seconds);}}}
+      if(blocked&&alive(running)){inc('closed');if(last){last.phase='closed';if(running.observed){
+        previewEvent(running,'stopped',last.position_seconds,last.duration_seconds);checkpointNative('stopped');
+      }}}
       running=null;blocked=false;
     }
     // The following rehearsal never sends RPCs or alters state.outbox.
@@ -403,7 +412,7 @@ function selectResume(snapshot,media,approval,owner,device){
     }
     // First pilot sends a pair only after confirmed native playback ends.
     // Same captured base revision and session, atomic server transaction.
-    function queueConfirmed(ctx,p,d){
+    function queueConfirmed(ctx,p,d,kind){
       if(!HDREZKA_PILOT_WRITE_ENABLED||!ctx.writeEligible||!alive(ctx)||!state.auth||
         !approval||!option('capture',true)||!validUUID(state.deviceId)||
         !isSafeSeq(ctx.baseRevision)||ctx.baseRevision>state.revision||
@@ -414,23 +423,35 @@ function selectResume(snapshot,media,approval,owner,device){
         owner:state.userId,device:state.deviceId};
       // Readiness flags are reachable only in the CI-enabled build, not in
       // published or ordinary test branches. Never infer approval from a title.
-      var finalKind=d>=60&&p/d>=0.9?'completed':'stopped';
+      var finalKind=d>=60&&p/d>=0.9?'completed':kind;
+      if(ctx.writeCompleted)return false;
+      if(ctx.lastPosition===p&&ctx.lastDuration===d&&finalKind!=='stopped')return false;
+      if(ctx.writeStarted&&!Number.isSafeInteger(ctx.ackRevision))return false;
+      // A newer snapshot for this episode means the active session may have
+      // been reset or superseded. Do not silently adopt its revision.
+      if(ctx.writeStarted&&state.snapshot&&(state.snapshot.watch_state||[]).some(function(w){
+        return w.media_key===c.media_key&&w.episode_key===c.episode_key&&
+          Number(w.updated_revision)>ctx.ackRevision;
+      })){ctx.writeEligible=false;inc('pilot_stale_session');return false;}
       function make(kind,position,duration,offset){
         var input={schema:1,kind:kind,media_key:c.media_key,episode_key:c.episode_key,
           source_recipe:c.source_recipe,position_seconds:position,duration_seconds:duration,external:false};
         var a=pilotCore.admit(input,approval,gate);
         if(!a.ok)return null;
         var e=Object.assign({},a.event,{event_id:uuid(),device_id:state.deviceId,
-          device_seq:state.seq+offset,base_revision:ctx.baseRevision,playback_session_id:ctx.id});
+          device_seq:state.seq+offset,base_revision:ctx.writeStarted?ctx.ackRevision:ctx.baseRevision,playback_session_id:ctx.id});
         return pilotCore.preflight(e,state.deviceId,state.revision).ok?e:null;
       }
-      var start=make('started',0,0,1),finish=make(finalKind,p,d,2);
-      if(!start||!finish||start.event_id===finish.event_id)return false;
+      var start=ctx.writeStarted?null:make('started',0,0,1),finish=make(finalKind,p,d,ctx.writeStarted?1:2);
+      if(!finish||(!ctx.writeStarted&&(!start||start.event_id===finish.event_id)))return false;
+      if(state.outbox.some(function(e){return e.source_kind==='hdrezka'&&e.playback_session_id===ctx.id;}))return false;
       // Do not recreate an episode after a locally queued manual reset.
       if(state.outbox.some(function(e){return e.media_key===c.media_key&&e.episode_key===c.episode_key&&
         (e.kind==='marked_unwatched'||e.kind==='deleted');}))return false;
-      state.seq+=2;state.outbox.push(start,finish);
-      inc('pilot_pairs_queued');
+      if(start){state.seq+=2;state.outbox.push(start,finish);inc('pilot_pairs_queued');}
+      else {state.seq++;state.outbox.push(finish);inc('pilot_checkpoints_queued');}
+      ctx.writeStarted=true;ctx.lastPosition=p;ctx.lastDuration=d;
+      if(finalKind==='completed')ctx.writeCompleted=true;
       recoveryWritePending=true;
       save();scheduleSync();
       return true;
@@ -440,11 +461,18 @@ function selectResume(snapshot,media,approval,owner,device){
       var a=pair[0],b=pair[1];
       if(!pilotCore.preflight(a,state.deviceId,state.revision).ok||
          !pilotCore.preflight(b,state.deviceId,state.revision).ok)return false;
-      return a.kind==='started'&&(b.kind==='stopped'||b.kind==='completed')&&
+      return a.kind==='started'&&(b.kind==='progress'||b.kind==='paused'||b.kind==='stopped'||b.kind==='completed')&&
         a.playback_session_id===b.playback_session_id&&a.media_key===b.media_key&&
         a.episode_key===b.episode_key&&a.base_revision===b.base_revision&&
         a.device_seq+1===b.device_seq&&a.event_id!==b.event_id&&
         JSON.stringify(a.source_recipe)===JSON.stringify(b.source_recipe);
+    }
+    function ack(batch,data){
+      if(!running||!batch.length||running.id!==batch[0].playback_session_id)return;
+      // Only a fully accepted transaction can establish a fresh revision.
+      // Duplicate/ignored acknowledgements require a new confirmed session.
+      if(data.ignored||data.duplicates||data.accepted!==batch.length){running.writeEligible=false;return;}
+      running.ackRevision=data.revision;
     }
     function resumeRecord(key,record){
       if(!enabled()||!approval||!record||record.source_kind!=='hdrezka'||
@@ -460,7 +488,7 @@ function selectResume(snapshot,media,approval,owner,device){
       var copy=null;if(last){copy={};for(k in last)if(Object.prototype.hasOwnProperty.call(last,k))copy[k]=last[k];}
       return {schema:1,mode:enabled()?'SHADOW':'LEGACY',counts:c,last:copy,preview:preview?Object.assign({},preview):null};
     }
-    return {api:{version:1,prepare:prepare,report:report},approveLast:approveLast,resumeRecord:resumeRecord,preflightPair:preflightPair,clear:clear,create:create,
+    return {api:{version:1,prepare:prepare,report:report},approveLast:approveLast,resumeRecord:resumeRecord,preflightPair:preflightPair,preflightSingle:function(e){return pilotCore.preflight(e,state.deviceId,state.revision).ok;},ack:ack,checkpointNative:checkpointNative,clear:clear,create:create,
       start:start,time:time,close:close,marked:marked,blocked:function(){return blocked;}};
   })();
 
@@ -1172,7 +1200,7 @@ function selectResume(snapshot,media,approval,owner,device){
       subscribe(L.PlayerVideo.listener,'timeupdate',function(e){
         if(!hdrezkaShadow.time(e))updateProgress(e);
       });
-      subscribe(L.PlayerVideo.listener,'pause',function() { checkpoint(active,'paused',true); });
+      subscribe(L.PlayerVideo.listener,'pause',function() { hdrezkaShadow.checkpointNative('paused');checkpoint(active,'paused',true); });
       subscribe(L.PlayerVideo.listener,'ended',function() {
         if (!active || active.external) return;
         if (active.duration) active.position = active.duration;
@@ -1393,7 +1421,12 @@ function selectResume(snapshot,media,approval,owner,device){
       batch=state.outbox.slice(0,2);
       if(batch.length===2&&(batch[1].source_kind!=='hdrezka'||
         batch[1].playback_session_id!==batch[0].playback_session_id))batch=batch.slice(0,1);
-      if(!hdrezkaShadow.preflightPair(batch))
+      if(batch[0].kind!=='started'){
+        batch=batch.slice(0,1);
+        if(['progress','paused','stopped','completed'].indexOf(batch[0].kind)<0||
+          !hdrezkaShadow.preflightSingle(batch[0]))
+          return quarantineHdrezka(batch,'invalid_hdrezka_checkpoint',done,owner,recoveryCount,revisionRetries);
+      }else if(!hdrezkaShadow.preflightPair(batch))
         return quarantineHdrezka(batch,'invalid_hdrezka_pair',done,owner,recoveryCount,revisionRetries);
       // Persist the IDs before the first network attempt; retry the same IDs.
       if(!recoveryWritePending){
@@ -1439,6 +1472,7 @@ function selectResume(snapshot,media,approval,owner,device){
         data.accepted+data.duplicates+data.ignored!==batch.length))
         return done(new Error('hdrezka_invalid_ack'));
       if (number(data.ignored)>0) note('Часть устаревших изменений пропущена: ' + data.ignored);
+      if(hdBatch)hdrezkaShadow.ack(batch,data);
       state.outbox.splice(0,batch.length);
       state.revision = Math.max(0,Math.floor(number(data.revision)));
       rebaseRemainder(base,state.revision,batch,number(data.ignored));
