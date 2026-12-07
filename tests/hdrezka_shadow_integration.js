@@ -9,11 +9,11 @@ if(!hdPath)throw Error('HDREZKA_JS must point to the pinned integration branch c
 const hd=fs.readFileSync(hdPath,'utf8');
 assert.ok(hd.includes('    bootstrap();\n})();'));
 const hdSource=hd.replace('    bootstrap();\n})();',
-  '    window.__prepareHdrezka=rezkaShadowPrepare;\n})();');
+  '    window.__prepareHdrezka=rezkaShadowPrepare;window.__launchHdrezka=rezkaWatchLaunch;window.__installHdrezka=rezkaWatchInstall;\n})();');
 
-function harness({enabled=true,loadHdFirst=false,writer=false,saved=null}={}){
+function harness({enabled=true,loadHdFirst=false,writer=false,saved=null,installLegacy=false}={}){
   const settings={},local={},requests=[],events=[],notices=[];
-  const storage={lsp_hdrezka_shadow:enabled};
+  const storage={lsp_hdrezka_shadow:enabled,rezka_domain:'https://rezka.example.invalid/',rezka_bridge_url:'https://bridge.example.invalid',rezka_bridge_token:'a'.repeat(64)};
   const user='11111111-1111-4111-8111-111111111111';
   const device='22222222-2222-4222-8222-222222222222';
   let clock=1000000,rev=0,random=0;
@@ -55,7 +55,7 @@ function harness({enabled=true,loadHdFirst=false,writer=false,saved=null}={}){
   function run(src){return vm.runInContext(src,context,{timeout:5000});}
   const runtime=writer?sync.replace('var HDREZKA_PILOT_WRITE_ENABLED = false;','var HDREZKA_PILOT_WRITE_ENABLED = true;'):sync;
   if(writer)assert.notEqual(runtime,sync,'test-only writer unlock must match exactly');
-  if(loadHdFirst){run(hdSource);run(runtime);}else{run(runtime);run(hdSource);}
+  if(loadHdFirst){run(hdSource);if(installLegacy)run('__installHdrezka()');run(runtime);}else{run(runtime);run(hdSource);if(installLegacy)run('__installHdrezka()');}
   function prepare(overrides='{}',info='{}',season='{}',episode='{}'){
     return run('(()=>{const play={url:"https://cdn.example.invalid/secret"};'+
       '__prepareHdrezka(Object.assign({film_id:"777",is_series:true},'+info+'),'+
@@ -319,4 +319,22 @@ test('rejected initial transaction isolates dependent checkpoints as well as ind
  h.failPush('invalid_hdrezka_recipe');legacyTorrent(h);h.api().sync();
  assert.equal(h.api().status().hdrezkaQuarantined,4);
  assert.ok(h.events.length>0&&h.events.every(e=>e.source_kind==='torrent'));
+});
+
+test('actual two-plugin ownership handshake suppresses Netlify only for claimed native sessions in either listener order',()=>{
+ for(const loadHdFirst of [true,false]){
+  const h=harness({writer:true,loadHdFirst,installLegacy:true});approve(h);
+  const p=h.prepare();h.context.__testPlay=p;
+  h.run('__launchHdrezka({page_url:"https://rezka.example.invalid/series/drama/777-test.html"},{title:"Test"},{id:"4",name:"Studio"},{id:"31"},{episode_id:"98"},__testPlay.url,__testPlay.__lsp_hdrezka_shadow_v1)');
+  const before=h.requests.filter(x=>x.includes('/v1/watch/progress')).length;
+  h.player.emit('create',{data:p});h.player.emit('start',p);
+  h.clock(1020001);h.video.emit('timeupdate',{current:20,duration:200});
+  h.player.emit('destroy',{});h.api().sync();
+  assert.equal(h.events.filter(e=>e.source_kind==='hdrezka').length,3);
+  assert.equal(h.requests.filter(x=>x.includes('/v1/watch/progress')).length,before);
+  const ext=h.prepare();h.context.__testPlay=ext;
+  h.run('__launchHdrezka({page_url:"https://rezka.example.invalid/series/drama/777-test.html"},{title:"Test"},{id:"4",name:"Studio"},{id:"31"},{episode_id:"98"},__testPlay.url,__testPlay.__lsp_hdrezka_shadow_v1)');
+  h.player.emit('create',{data:ext});h.player.emit('external',ext);
+  assert.equal(h.requests.filter(x=>x.includes('/v1/watch/progress')).length,before+1);
+ }
 });
