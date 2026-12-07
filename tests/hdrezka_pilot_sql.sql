@@ -88,6 +88,44 @@ begin
      (select state from public.lsp_watch_state where media_key=media and episode_key='s1:e1')<>'reset'
      then raise exception 'reset resurrected'; end if;
   n:=n+1;
+  -- Fresh, separately approved viewing on A; B reads the exact saved tuple.
+  e:=e||jsonb_build_object('media_key','tmdb:tv:123457','device_seq',5,
+    'event_id',gen_random_uuid(),'base_revision',8,
+    'source_recipe',(e->'source_recipe')||'{"film_id":"124"}'::jsonb);
+  q:=e||jsonb_build_object('event_id',gen_random_uuid(),'device_seq',6,
+    'kind','progress','position_seconds',123,'duration_seconds',1000);
+  r:=public.lsp_sync_push(jsonb_build_array(e,q),8);
+  if r->>'accepted'<>'2' or r->>'revision'<>'10' then raise exception 'periodic first pair failed: %',r; end if;
+  n:=n+1;
+  q:=e||jsonb_build_object('event_id',gen_random_uuid(),'device_seq',7,
+    'base_revision',10,'kind','progress','position_seconds',95,'duration_seconds',1000);
+  r:=public.lsp_sync_push(jsonb_build_array(q),10);
+  if r->>'accepted'<>'1' or public.lsp_get_resume('tmdb:tv:123457')->>'position_seconds'<>'95'
+     then raise exception 'acknowledged rewind failed'; end if;
+  n:=n+1;
+  r:=public.lsp_get_resume('tmdb:tv:123457');
+  if r->>'revision'<>'11' or r->>'source_kind'<>'hdrezka' or
+     r->>'episode_key'<>'s1:e1' or r->'source_recipe'->>'translator_id'<>'5'
+     or r->'source_recipe'->>'film_id'<>'124' then raise exception 'cross-device resume tuple incorrect'; end if;
+  n:=n+1;
+  -- B continues same translation. A's subsequent checkpoint must lose even
+  -- when it has a current global revision; B's actual rewind is authoritative.
+  q:=e||jsonb_build_object('event_id',gen_random_uuid(),'device_id',b,'device_seq',5,
+    'base_revision',11,'playback_session_id',session_b);
+  r:=public.lsp_sync_push(jsonb_build_array(q),11);
+  if r->>'accepted'<>'1' or public.lsp_get_resume('tmdb:tv:123457')->>'position_seconds'<>'95'
+     then raise exception 'second device launch lost progress'; end if;
+  n:=n+1;
+  q:=e||jsonb_build_object('event_id',gen_random_uuid(),'device_seq',8,'base_revision',12,
+    'kind','progress','position_seconds',999,'duration_seconds',1000);
+  r:=public.lsp_sync_push(jsonb_build_array(q),12);
+  if r->>'ignored'<>'1' then raise exception 'older device checkpoint accepted'; end if;
+  q:=e||jsonb_build_object('event_id',gen_random_uuid(),'device_id',b,'device_seq',6,'base_revision',13,
+    'playback_session_id',session_b,'kind','progress','position_seconds',150,'duration_seconds',1000);
+  r:=public.lsp_sync_push(jsonb_build_array(q),13);
+  if r->>'accepted'<>'1' or public.lsp_get_resume('tmdb:tv:123457')->>'position_seconds'<>'150'
+     then raise exception 'second device progress failed'; end if;
+  n:=n+1;
   perform set_config('request.jwt.claim.sub','22222222-2222-4222-8222-222222222222',true);
   if (select count(*) from public.lsp_source_progress)<>0 or
      (select count(*) from public.lsp_sync_events)<>0 or
