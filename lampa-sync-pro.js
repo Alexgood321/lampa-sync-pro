@@ -1391,7 +1391,8 @@ function selectResume(snapshot,media,approval,owner,device){
       // A paired start/checkpoint must stay together, never share a legacy batch.
       if(!HDREZKA_PILOT_WRITE_ENABLED)return done(new Error('hdrezka_writer_locked'));
       batch=state.outbox.slice(0,2);
-      if(batch.length===2&&batch[1].source_kind!=='hdrezka')batch=batch.slice(0,1);
+      if(batch.length===2&&(batch[1].source_kind!=='hdrezka'||
+        batch[1].playback_session_id!==batch[0].playback_session_id))batch=batch.slice(0,1);
       if(!hdrezkaShadow.preflightPair(batch))
         return quarantineHdrezka(batch,'invalid_hdrezka_pair',done,owner,recoveryCount,revisionRetries);
       // Persist the IDs before the first network attempt; retry the same IDs.
