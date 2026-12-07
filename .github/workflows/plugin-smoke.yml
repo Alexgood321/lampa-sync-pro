@@ -42,7 +42,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Alexgood321/lampa-hdrezka
-          ref: 93a6d8ded04c119140c54a5a89dbdd94d89b6475
+          ref: f53bfcd50843d6647203aea8774110793b1f3b99
           path: .hdrezka-shadow-fixture
           persist-credentials: false
       - name: Checkout pinned NUM HDRezka overlay counterpart
