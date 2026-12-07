@@ -30,6 +30,20 @@ jobs:
         run: node --check lampa-sync-pro.js
       - name: HDRezka v1 contract (isolated)
         run: node --test tests/hdrezka_contract_smoke.js
+      - name: Checkout pinned HDRezka diagnostic counterpart
+        uses: actions/checkout@v4
+        with:
+          repository: Alexgood321/lampa-hdrezka
+          ref: 98f11726f8cbb37d515eb70f5b037e8b5d2184f1
+          path: .hdrezka-shadow-fixture
+          persist-credentials: false
+      - name: HDRezka cross-plugin SHADOW lifecycle
+        env:
+          HDREZKA_JS: .hdrezka-shadow-fixture/rezka.js
+        run: |
+          node --check "$HDREZKA_JS"
+          node --test tests/hdrezka_shadow_integration.js
+          node --test .hdrezka-shadow-fixture/tests/watch-events.test.cjs .hdrezka-shadow-fixture/tests/online-lifecycle.test.cjs .hdrezka-shadow-fixture/tests/card-source-controls.test.cjs
       - name: Auth / offline / capture
         run: node tests/plugin_smoke.js
       - name: Cloud card and TorrServer resume
