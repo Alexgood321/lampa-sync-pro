@@ -67,7 +67,12 @@ function harness({enabled=true,loadHdFirst=false,writer=false,saved=null}={}){
     report:()=>context.LampaSyncPro.hdrezkaShadow.report(),api:()=>context.LampaSyncPro,
     clock:(v)=>{clock=v;},attempts,failPush:v=>{pushFailure=v;},failPersistence:v=>{persistenceFailure=v;}};
 }
-function begin(h,p,external=false){h.player.emit('create',{data:p});h.player.emit(external?'external':'start',p);}
+function begin(h,p,external=false){
+  h.player.emit('create',{data:p});
+  if(!external&&p.__lsp_hdrezka_shadow_v1)
+    h.api().hdrezkaShadow.claimNative(p.__lsp_hdrezka_shadow_v1);
+  h.player.emit(external?'external':'start',p);
+}
 test('embedded validator exactly matches the tested pure contract',()=>{
   const body=sync.split('/* HDREZKA_CONTRACT_BEGIN */')[1].split('/* HDREZKA_CONTRACT_END */')[0].trim();
   assert.equal(body,contract);
@@ -272,4 +277,46 @@ test('damaged first session cannot quarantine the next independent intact pair',
   assert.equal(restarted.api().status().queued,0);
   assert.equal(restarted.api().status().hdrezkaQuarantined,1);
   assert.deepEqual(restarted.attempts[0].map(e=>e.event_id),valid);
+});
+
+test('periodic native capture uses one start, then acknowledged checkpoints and final stop',()=>{
+ const h=harness({writer:true});approve(h);
+ const p=h.prepare();assert.equal(h.api().hdrezkaShadow.reserveNative(p.__lsp_hdrezka_shadow_v1),true);
+ begin(h,p);h.clock(1020001);h.video.emit('timeupdate',{current:20,duration:200});
+ assert.equal(h.api().status().queued,2);h.api().sync();
+ h.clock(1040002);h.video.emit('timeupdate',{current:40,duration:200});h.api().sync();
+ h.clock(1041000);h.video.emit('timeupdate',{current:35,duration:200});
+ h.video.emit('pause');h.api().sync();h.player.emit('destroy',{});h.api().sync();
+ assert.deepEqual(h.events.map(e=>e.kind),['started','progress','progress','paused','stopped']);
+ assert.deepEqual(h.events.map(e=>e.position_seconds),[0,20,40,35,35]);
+ assert.equal(new Set(h.events.map(e=>e.playback_session_id)).size,1);
+ assert.deepEqual(h.events.map(e=>e.base_revision),[0,0,2,3,4]);
+});
+test('offline periodic and final checkpoints survive restart and drain with original IDs',()=>{
+ const h=harness({writer:true});approve(h);const p=h.prepare();begin(h,p);
+ h.clock(1020001);h.video.emit('timeupdate',{current:20,duration:200});
+ h.clock(1040002);h.video.emit('timeupdate',{current:40,duration:200});
+ h.video.emit('timeupdate',{current:45,duration:200});h.player.emit('destroy',{});
+ const saved=h.local.lampa_sync_pro_local_v1, events=JSON.parse(saved).outbox;
+ assert.equal(events.length,4);assert.deepEqual(events.map(e=>e.kind),['started','progress','progress','stopped']);
+ const next=harness({writer:true,saved});next.api().sync();
+ assert.deepEqual(next.events.map(e=>e.event_id),events.map(e=>e.event_id));
+ assert.deepEqual(next.events.map(e=>e.base_revision),[0,0,2,3]);
+ assert.equal(next.events.at(-1).position_seconds,45);
+});
+test('disable stops new ownership but drains active native session to closure',()=>{
+ const h=harness({writer:true});approve(h);const p=h.prepare();begin(h,p);
+ h.clock(1020001);h.video.emit('timeupdate',{current:20,duration:200});h.api().sync();
+ h.settings.lsp_hdrezka_shadow.onChange(false);
+ h.clock(1040002);h.video.emit('timeupdate',{current:40,duration:200});h.player.emit('destroy',{});h.api().sync();
+ assert.deepEqual(h.events.map(e=>e.kind),['started','progress','progress','stopped']);
+ assert.equal(h.prepare().__lsp_hdrezka_shadow_v1,undefined);
+});
+test('rejected initial transaction isolates dependent checkpoints as well as independent pair',()=>{
+ const h=harness({writer:true});approve(h);const p=h.prepare();begin(h,p);
+ h.clock(1020001);h.video.emit('timeupdate',{current:20,duration:200});
+ h.clock(1040002);h.video.emit('timeupdate',{current:40,duration:200});h.player.emit('destroy',{});
+ h.failPush('invalid_hdrezka_recipe');legacyTorrent(h);h.api().sync();
+ assert.equal(h.api().status().hdrezkaQuarantined,4);
+ assert.ok(h.events.length>0&&h.events.every(e=>e.source_kind==='torrent'));
 });
