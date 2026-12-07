@@ -3002,8 +3002,8 @@ function selectResume(snapshot,media,approval,owner,device){
         var rows=[{title:'Режим: '+r.mode}];
         Object.keys(r.counts).forEach(function(k){rows.push({title:k+': '+r.counts[k]});});
         if(r.last)Object.keys(r.last).forEach(function(k){rows.push({title:k+': '+String(r.last[k])});});
-        if(r.preview)Object.keys(r.preview).forEach(function(k){rows.push({title:'preview_'+k+': '+String(r.preview[k])});});
         else rows.push({title:'Пока нет событий HDRezka'});
+        if(r.preview)Object.keys(r.preview).forEach(function(k){rows.push({title:'preview_'+k+': '+String(r.preview[k])});});
         L.Select.show({title:'HDRezka · SHADOW',items:rows,onSelect:function(){}});
       }else note(r.mode+' · '+JSON.stringify(r.counts)+(r.last?' · '+JSON.stringify(r.last):''));
     });
