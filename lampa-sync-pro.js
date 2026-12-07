@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.27-pilot-writer-preview | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.28-pilot | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,10 +12,10 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.27';
-  var CHANNEL = 'pilot-writer-preview';
-  // Compile-time lock: only the disposable CI harness enables this writer.
-  var HDREZKA_PILOT_WRITE_ENABLED = false;
+  var VERSION = '0.1.28';
+  var CHANNEL = 'pilot';
+  // Available, but never active by default. Account/device opt-in required.
+  var HDREZKA_PILOT_WRITE_ENABLED = true;
   var BASE = 'https://kkrmivgrnfqauvplccqm.supabase.co';
   var KEY = 'sb_publishable_mpmJzdr8DZM4kukXPAdKmw_6YDWl2VH';
   var STORE_KEY = 'lampa_sync_pro_local_v1';
@@ -25,7 +25,7 @@
   var networkBusy = false, refreshing = false, refreshWaiters = [];
   var lastSuccessfulSync = 0;
   var recoveryWritePending = false;
-  var hdrezkaQuarantine = [];
+  var hdrezkaQuarantine = [], pilotBinding=null, pilotApproval=null;
   var retryAfter = 0, active = null, staged = null, currentFull = null;
   var lastTorrent = null, torrPoll = null, torrStatus = 'not_checked';
   var torrentResumeJob = null, torrentFocusJob = null;
@@ -187,7 +187,7 @@ function matchesApproval(body,approval,owner,device){
 function admit(body,approval,gate){
   const checked=validate(body);
   if(!checked.ok)return checked;
-  if(!gate||gate.mode!=='PILOT'||gate.backupVerified!==true||
+  if(!gate||gate.mode!=='PILOT'||(gate.backupVerified!==true&&gate.backupWaived!==true)||
      gate.compatibleReadersVerified!==true||gate.queueVerified!==true)
     return {ok:false,reason:'pilot_locked'};
   if(!matchesApproval(checked.event,approval,gate.owner,gate.device))
@@ -278,6 +278,16 @@ function selectResume(snapshot,media,approval,owner,device){
     function inc(name){counts[name]=(counts[name]||0)+1;}
     function clear(){pending=null;running=null;blocked=false;counts={};last=null;approval=null;preview=null;}
     function enabled(){return !STOPPED && loaded && option('hdrezka_shadow',false);}
+    function pilotEnabled(){return !!(HDREZKA_PILOT_WRITE_ENABLED&&pilotBinding&&state.auth&&
+      pilotBinding.owner===state.userId&&pilotBinding.device===state.deviceId&&pilotBinding.backupWaived===true);}
+    function setPilot(on,done){
+      if(!loaded||!state.auth||!validUUID(state.userId)||!validUUID(state.deviceId))return done(false);
+      if(on&&activeCloud())return done(false);
+      pilotBinding=on?{owner:state.userId,device:state.deviceId,backupWaived:true}:null;
+      if(on)L.Storage.set('lsp_hdrezka_shadow',true);
+      persistRecoveredQueue(function(err){if(err&&on)pilotBinding=null;done(!err);});
+    }
+    function restoreApproval(){approval=pilotApproval;}
     function marked(data){return !!data && Object.prototype.hasOwnProperty.call(data,MARK);}
     function prepare(candidate) {
       if(!enabled())return null;
@@ -314,7 +324,7 @@ function selectResume(snapshot,media,approval,owner,device){
         ctx.owner===state.userId && ctx.device===state.deviceId;
     }
     function eligible(ctx){
-      return HDREZKA_PILOT_WRITE_ENABLED && alive(ctx) && !!approval &&
+      return pilotEnabled() && alive(ctx) && !!approval &&
         option('capture',true) && !!state.auth && ctx.shape &&
         state.outbox.length<=598 && hdrezkaQuarantine.length<100 &&
         pilotCore.matchesApproval({media_key:ctx.candidate.media_key,episode_key:ctx.candidate.episode_key,
@@ -326,7 +336,9 @@ function selectResume(snapshot,media,approval,owner,device){
     function claimNative(marker){
       if(!running||running.id!==marker||['created','started'].indexOf(running.phase)<0||
         !eligible(running))return false;
-      running.cloudOwned=true;
+      if(Date.now()-running.at>120000||Date.now()<running.at)return false;
+      running.cloudOwned=true;running.writeEligible=true;running.approval=Object.assign({},approval);
+      running.backupWaived=true;
       return true;
     }
     function drain(){
@@ -351,7 +363,7 @@ function selectResume(snapshot,media,approval,owner,device){
       }
       running.phase=external?'external':'started';
       running.baseRevision=state.revision;
-      running.writeEligible=!external&&eligible(running);
+      running.writeEligible=!external&&(running.cloudOwned||eligible(running));
       running.nextCheckpoint=Date.now()+20000;
       preview=null;
       inc(external?'external_handoff':'start_signal');
@@ -399,11 +411,13 @@ function selectResume(snapshot,media,approval,owner,device){
     // Approval is explicit, in memory, scoped to this account/device/episode.
     function approveLast(){
       if(!enabled()||!state.auth||!validUUID(state.userId)||!validUUID(state.deviceId)||
-          !last||last.contract_shape!==true)return false;
+          !last||last.contract_shape!==true||last.phase!=='closed'||last.duration_seconds<=0)return false;
       approval={schema:1,evidence:'operator_checked',owner:state.userId,device:state.deviceId,
         media_key:last.media_key,episode_key:last.episode_key,film_id:last.film_id,
         season_id:last.season_id,episode_id:last.episode_id};
+      pilotApproval=Object.assign({},approval);save();
       preview=null;inc('operator_approval');
+      if(currentFull)updateFull(currentFull);
       return true;
     }
     function previewEvent(ctx,kind,p,d){
@@ -433,15 +447,14 @@ function selectResume(snapshot,media,approval,owner,device){
     // Same captured base revision and session, atomic server transaction.
     function queueConfirmed(ctx,p,d,kind){
       if(!HDREZKA_PILOT_WRITE_ENABLED||!ctx.cloudOwned||!ctx.writeEligible||!alive(ctx)||!state.auth||
-        !approval||!option('capture',true)||!validUUID(state.deviceId)||
+        !ctx.approval||ctx.backupWaived!==true||!validUUID(state.deviceId)||
         !isSafeSeq(ctx.baseRevision)||ctx.baseRevision>state.revision||
-        p<=0||d<=0||state.outbox.length>598||hdrezkaQuarantine.length>=100||
+        p<0||(!ctx.writeStarted&&p===0)||d<=0||state.outbox.length>598||hdrezkaQuarantine.length>=100||
         !isSafeSeq(state.seq+2))return false;
       var c=ctx.candidate;
-      var gate={mode:'PILOT',backupVerified:true,compatibleReadersVerified:true,queueVerified:true,
+      var gate={mode:'PILOT',backupWaived:ctx.backupWaived===true,compatibleReadersVerified:true,queueVerified:true,
         owner:state.userId,device:state.deviceId};
-      // Readiness flags are reachable only in the CI-enabled build, not in
-      // published or ordinary test branches. Never infer approval from a title.
+      // Explicit per-device waiver; never misreport a backup as verified.
       var finalKind=d>=60&&p/d>=0.9?'completed':kind;
       if(ctx.writeCompleted)return false;
       if(ctx.lastPosition===p&&ctx.lastDuration===d&&finalKind!=='stopped')return false;
@@ -456,7 +469,7 @@ function selectResume(snapshot,media,approval,owner,device){
       function make(kind,position,duration,offset){
         var input={schema:1,kind:kind,media_key:c.media_key,episode_key:c.episode_key,
           source_recipe:c.source_recipe,position_seconds:position,duration_seconds:duration,external:false};
-        var a=pilotCore.admit(input,approval,gate);
+        var a=pilotCore.admit(input,ctx.approval,gate);
         if(!a.ok)return null;
         var e=Object.assign({},a.event,{event_id:uuid(),device_id:state.deviceId,
           device_seq:state.seq+offset,base_revision:Number.isSafeInteger(ctx.ackRevision)?ctx.ackRevision:ctx.baseRevision,playback_session_id:ctx.id});
@@ -495,27 +508,34 @@ function selectResume(snapshot,media,approval,owner,device){
       running.ackRevision=data.revision;
     }
     function resumeRecord(key,record){
-      if(!enabled()||!approval||!record||record.source_kind!=='hdrezka'||
+      if(!state.auth||!record||record.source_kind!=='hdrezka'||
         !Number.isSafeInteger(record.revision)||record.revision<1||
         record.watched_state!=='in_progress'||record.media_key!==key)return null;
-      var candidate=pilotCore.selectResume({resume_pointers:[Object.assign({},record,{updated_revision:record.revision})],source_progress:[record],
-        watch_state:[{media_key:key,episode_key:record.episode_key,state:record.watched_state}]},
-        key,approval,state.userId,state.deviceId);
-      return candidate;
+      var local=getEpisodeState(key,record.episode_key);
+      if(local&&(local.state==='reset'||local.state==='completed'))return null;
+      var v=validate({schema:1,kind:'progress',media_key:key,episode_key:record.episode_key,
+        source_recipe:record.source_recipe,position_seconds:record.position_seconds,
+        duration_seconds:record.duration_seconds,external:false});
+      if(!v.ok)return null;
+      var r=v.event.source_recipe,sk=['hdrezka',r.film_id,r.season_id,r.episode_id,r.translator_id].join(':');
+      if(sk!==record.source_key)return null;
+      // An authenticated account's saved tuple is a READ candidate only.
+      // Provider rechecks the exact page/episode/voice; this never grants writer approval.
+      return Object.assign({},v.event,{source_key:sk,watched_state:'in_progress',revision:record.revision});
     }
     function report(){
       var c={}, k;for(k in counts)if(Object.prototype.hasOwnProperty.call(counts,k))c[k]=counts[k];
       var copy=null;if(last){copy={};for(k in last)if(Object.prototype.hasOwnProperty.call(last,k))copy[k]=last[k];}
-      return {schema:1,mode:enabled()?'SHADOW':'LEGACY',counts:c,last:copy,preview:preview?Object.assign({},preview):null};
+      return {schema:1,mode:pilotEnabled()&&enabled()?'PILOT':enabled()?'SHADOW':'LEGACY',counts:c,last:copy,preview:preview?Object.assign({},preview):null};
     }
-    return {api:{version:1,prepare:prepare,report:report,reserveNative:reserveNative,claimNative:claimNative},drain:drain,activeCloud:activeCloud,approveLast:approveLast,resumeRecord:resumeRecord,preflightPair:preflightPair,preflightSingle:function(e){return pilotCore.preflight(e,state.deviceId,state.revision).ok;},ack:ack,checkpointNative:checkpointNative,clear:clear,create:create,
+    return {api:{version:1,prepare:prepare,report:report,reserveNative:reserveNative,claimNative:claimNative},drain:drain,activeCloud:activeCloud,setPilot:setPilot,pilotEnabled:pilotEnabled,restoreApproval:restoreApproval,approveLast:approveLast,resumeRecord:resumeRecord,preflightPair:preflightPair,preflightSingle:function(e){return pilotCore.preflight(e,state.deviceId,state.revision).ok;},ack:ack,checkpointNative:checkpointNative,clear:clear,create:create,
       start:start,time:time,close:close,marked:marked,blocked:function(){return blocked;}};
   })();
 
   function snapshotState() {
     return { schema: 1, userId: state.userId, auth: state.auth, deviceId: state.deviceId,
       seq: state.seq, revision: state.revision, snapshot: state.snapshot,
-      outbox: state.outbox.slice(), hdrezkaQuarantine:hdrezkaQuarantine.slice(), lastTorrent: state.lastTorrent, lastPlayback:state.lastPlayback };
+      outbox: state.outbox.slice(), hdrezkaQuarantine:hdrezkaQuarantine.slice(), pilotBinding:pilotBinding,pilotApproval:pilotApproval, lastTorrent: state.lastTorrent, lastPlayback:state.lastPlayback };
   }
   function fallbackLoad(cb) {
     storageMode = 'localstorage';
@@ -581,8 +601,20 @@ function selectResume(snapshot,media,approval,owner,device){
     }
     state.outbox = Array.isArray(s.outbox) ? s.outbox.filter(function (e) {
       return e && e.schema === 1 && validUUID(e.event_id) && validUUID(e.device_id);
-    }).slice(-750) : [];
+    }) : [];
+    // Never truncate a durable HDRezka chain when restoring older mixed queues.
+    if(!hasPendingHdrezka())state.outbox=state.outbox.slice(-750);
     hdrezkaQuarantine=Array.isArray(s.hdrezkaQuarantine)?s.hdrezkaQuarantine.slice():[];
+    if(state.auth&&state.userId&&s.pilotBinding&&s.pilotBinding.owner===state.userId&&
+      s.pilotBinding.device===state.deviceId&&s.pilotBinding.backupWaived===true)
+      pilotBinding={owner:state.userId,device:state.deviceId,backupWaived:true};
+    var ap=s.pilotApproval;
+    if(state.auth&&ap&&ap.schema===1&&ap.evidence==='operator_checked'&&ap.owner===state.userId&&
+      ap.device===state.deviceId&&/^tmdb:(tv|movie):[1-9]\d{0,11}$/.test(ap.media_key)&&
+      /^(movie|s\d{1,3}:e[1-9]\d{0,3})$/.test(ap.episode_key)&&/^[1-9]\d{0,11}$/.test(ap.film_id)&&
+      /^(0|[1-9]\d{0,11})$/.test(ap.season_id)&&/^(0|[1-9]\d{0,11})$/.test(ap.episode_id))
+      pilotApproval={schema:1,evidence:'operator_checked',owner:state.userId,device:state.deviceId,
+        media_key:ap.media_key,episode_key:ap.episode_key,film_id:ap.film_id,season_id:ap.season_id,episode_id:ap.episode_id};
     state.outbox.forEach(function(e) {
       var seq=Number(e.device_seq);
       if(isSafeSeq(seq) && seq>state.seq)state.seq=seq;
@@ -624,7 +656,7 @@ function selectResume(snapshot,media,approval,owner,device){
     if (!data || !data.access_token || !data.refresh_token || !data.user || !validUUID(data.user.id)) return false;
     var user = str(data.user.id);
     if(state.userId&&state.userId!==user&&(hasPendingHdrezka()||hdrezkaShadow.activeCloud())){note('Сначала синхронизируйте очередь HDRezka');return false;}
-    if(state.userId!==user){hdrezkaShadow.clear();hdrezkaQuarantine=[];}
+    if(state.userId!==user){hdrezkaShadow.clear();hdrezkaQuarantine=[];pilotBinding=null;pilotApproval=null;}
     if (state.userId && state.userId !== user) {
       realtimeStop();
       state.revision = 0;
@@ -787,7 +819,7 @@ function selectResume(snapshot,media,approval,owner,device){
   }
   function logout() {
     if(hasPendingHdrezka()||hdrezkaShadow.activeCloud()){note('Сначала завершите просмотр и синхронизируйте очередь HDRezka');return;}
-    hdrezkaShadow.clear();hdrezkaQuarantine=[];
+    hdrezkaShadow.clear();hdrezkaQuarantine=[];pilotBinding=null;pilotApproval=null;
     finishResumeLoading();
     realtimeStop();
     stopOnlineResume();
@@ -922,7 +954,7 @@ function selectResume(snapshot,media,approval,owner,device){
       duration_seconds: Math.round(ctx.duration) };
     if (!evt.event_id) return;
     state.outbox.push(evt);
-    if (state.outbox.length > 700) {
+    if (state.outbox.length > 700 && !hasPendingHdrezka()) {
       for (var i=0;i<state.outbox.length-600;i++) {
         if (state.outbox[i].kind==='progress') { state.outbox.splice(i,1); break; }
       }
@@ -1494,6 +1526,7 @@ function selectResume(snapshot,media,approval,owner,device){
         data.accepted+data.duplicates+data.ignored!==batch.length))
         return done(new Error('hdrezka_invalid_ack'));
       if (number(data.ignored)>0) note('Часть устаревших изменений пропущена: ' + data.ignored);
+      if(batch.some(function(e,i){return state.outbox[i]!==e;}))return done(new Error('queue_prefix_changed'));
       if(hdBatch)hdrezkaShadow.ack(batch,data);
       state.outbox.splice(0,batch.length);
       state.revision = Math.max(0,Math.floor(number(data.revision)));
@@ -1938,7 +1971,7 @@ function selectResume(snapshot,media,approval,owner,device){
     var ep = rec.episode_key === 'movie' ? 'фильм' : str(rec.episode_key).replace(/^s(\d+):e(\d+)$/,'С$1E$2');
     var sec = Math.floor(number(rec.position_seconds));
     var time = Math.floor(sec/60) + ':' + ('0'+(sec%60)).slice(-2);
-    return '☁ Продолжить · ' + ep + ' · ' + (sec > 0 ? time : 'с начала');
+    return '☁ Продолжить'+(rec.source_kind==='hdrezka'?' · HDRezka':'')+' · ' + ep + ' · ' + (sec > 0 ? time : 'с начала');
   }
   function fullRoot(e) {
     if (e && e.body && typeof e.body.find==='function') return e.body;
@@ -2079,7 +2112,8 @@ function selectResume(snapshot,media,approval,owner,device){
         else if(rec.source_kind==='lampac') resumeOnline(card,rec,e);
         else {
           var provider=win.LampaHDRezkaResume;
-          var checked=hdrezkaShadow.resumeRecord(key,rec);
+          var checked=hdrezkaShadow.resumeRecord(key,findCachedResume(key));
+          if(checked&&(checked.source_key!==rec.source_key||checked.episode_key!==rec.episode_key))checked=null;
           if(!checked||!provider||provider.version!==1||typeof provider.open!=='function'||
               !provider.open(card,checked,e.object||{}))
             return failResumeLoading('HDRezka: продолжение не подтверждено');
@@ -3049,6 +3083,7 @@ function selectResume(snapshot,media,approval,owner,device){
     return {version:VERSION,ready:loaded,authenticated:!!state.auth,
       email:state.auth && state.auth.email || '',revision:state.revision,
       queued:state.outbox.length,hdrezkaQuarantined:hdrezkaQuarantine.length,device:state.deviceId,storage:storageMode,
+      hdrezkaPilot:hdrezkaShadow.pilotEnabled(),hdrezkaActive:hdrezkaShadow.activeCloud(),
       capture:option('capture',true),autoNextComplete:option('auto_next_complete',true),
       platform:detectedPlatform(),player:devicePlayer(),
       busy:networkBusy,torrserver:torrStatus,
@@ -3150,7 +3185,20 @@ function selectResume(snapshot,media,approval,owner,device){
       param:{name:'lsp_hdrezka_shadow',type:'trigger',default:false},
       field:{name:'HDRezka: диагностика SHADOW',description:'Только локальная проверка событий, без записи в облако'},
       onChange:function(v){L.Storage.set('lsp_hdrezka_shadow',v===true||v==='true');hdrezkaShadow.drain();}});
-    button('lsp_hdrezka_approve_preview','HDRezka: подтвердить соответствие для проверки','Только после независимой проверки карточки и серии; без записи в базу',function(){
+    button('lsp_hdrezka_pilot','HDRezka: режим PILOT','По умолчанию выключен. Только подтверждённая серия и встроенный плеер',function(){
+      if(!L.Select||typeof L.Select.show!=='function')return note('Меню недоступно');
+      L.Select.show({title:'HDRezka: пилот на этом устройстве',items:[
+        {title:'Отмена',mode:'cancel'},
+        {title:'Выключить новые облачные сеансы',mode:'off'},
+        {title:'Включить без резервной копии базы (тестовый режим)',mode:'on'}
+      ],onSelect:function(item){
+        if(!item||['on','off'].indexOf(item.mode)<0)return;
+        hdrezkaShadow.setPilot(item.mode==='on',function(ok){
+          note(ok?(item.mode==='on'?'PILOT включён на этом устройстве; подтвердите эпизод':'PILOT выключен для новых сеансов'):'Не удалось сохранить режим PILOT');
+        });
+      }});
+    });
+    button('lsp_hdrezka_approve_preview','HDRezka: подтвердить соответствие эпизода','Только после независимой проверки карточки, фильма и серии',function(){
       if(!L.Select||typeof L.Select.show!=='function')return note('Меню подтверждения недоступно');
       var report=hdrezkaShadow.api.report(), last=report.last;
       if(!last||!last.contract_shape)return note('Нет корректного события HDRezka');
@@ -3161,7 +3209,7 @@ function selectResume(snapshot,media,approval,owner,device){
         // A stale confirmation dialog cannot approve a different launch.
         var now=hdrezkaShadow.api.report().last;
         if(!item||!item.confirm||!now||JSON.stringify(last)!==JSON.stringify(now))return;
-        if(hdrezkaShadow.approveLast())note('Соответствие подтверждено для локальной проверки; облачная запись выключена');
+        if(hdrezkaShadow.approveLast())note('Эпизод подтверждён на этом устройстве; '+(hdrezkaShadow.pilotEnabled()?'следующий встроенный запуск использует PILOT':'запись HDRezka выключена'));
       }});
     });
     button('lsp_hdrezka_report','HDRezka: отчёт диагностики','Счётчики и последнее событие; без токенов',function(){
@@ -3185,6 +3233,7 @@ function selectResume(snapshot,media,approval,owner,device){
       sanitizeSaved(saved);
       if (!state.deviceId) state.deviceId=uuid();
       loaded=true;
+      hdrezkaShadow.restoreApproval();
       restoreLastTorrent();
       save();
       registerIdentity();
