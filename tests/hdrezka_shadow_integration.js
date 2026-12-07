@@ -8,10 +8,11 @@ const hdPath=process.env.HDREZKA_JS;
 if(!hdPath)throw Error('HDREZKA_JS must point to the pinned integration branch checkout');
 const hd=fs.readFileSync(hdPath,'utf8');
 assert.ok(hd.includes('    bootstrap();\n})();'));
-const hdSource=hd.replace('    bootstrap();\n})();',
-  '    window.__prepareHdrezka=rezkaShadowPrepare;window.__launchHdrezka=rezkaWatchLaunch;window.__installHdrezka=rezkaWatchInstall;\n})();');
+function hdHooks(code){return code.replace('    bootstrap();\n})();',
+  '    window.__prepareHdrezka=rezkaShadowPrepare;window.__launchHdrezka=rezkaWatchLaunch;window.__installHdrezka=rezkaWatchInstall;\n})();');}
+const hdSource=hdHooks(hd);
 
-function harness({enabled=true,loadHdFirst=false,writer=false,saved=null,installLegacy=false,deviceOverride=null,remote=null}={}){
+function harness({enabled=true,loadHdFirst=false,writer=false,saved=null,installLegacy=false,deviceOverride=null,remote=null,oldSync=false,oldHd=false}={}){
   const settings={},local={},requests=[],events=[],notices=[];
   const storage={lsp_hdrezka_shadow:enabled,rezka_domain:'https://rezka.example.invalid/',rezka_bridge_url:'https://bridge.example.invalid',rezka_bridge_token:'a'.repeat(64)};
   const user='11111111-1111-4111-8111-111111111111';
@@ -54,8 +55,9 @@ function harness({enabled=true,loadHdFirst=false,writer=false,saved=null,install
       Noty:{show(t){notices.push(String(t));}}}});
   context.window=context;
   function run(src){return vm.runInContext(src,context,{timeout:5000});}
-  const runtime=sync; // exercise the unmodified release runtime against fake XHR only
-  if(loadHdFirst){run(hdSource);if(installLegacy)run('__installHdrezka()');run(runtime);}else{run(runtime);run(hdSource);if(installLegacy)run('__installHdrezka()');}
+  const runtime=oldSync?fs.readFileSync(process.env.OLD_SYNC_JS,'utf8'):sync;
+  const provider=oldHd?hdHooks(fs.readFileSync(process.env.OLD_HDREZKA_JS,'utf8')):hdSource;
+  if(loadHdFirst){run(provider);if(installLegacy)run('__installHdrezka()');run(runtime);}else{run(runtime);run(provider);if(installLegacy)run('__installHdrezka()');}
   function prepare(overrides='{}',info='{}',season='{}',episode='{}'){
     return run('(()=>{const play={url:"https://cdn.example.invalid/secret"};'+
       '__prepareHdrezka(Object.assign({film_id:"777",is_series:true},'+info+'),'+
@@ -372,4 +374,18 @@ test('second device reads exact HDRezka cloud checkpoint without acquiring write
  assert.equal(b.api().status().hdrezkaPilot,false);finishNative(b);assert.equal(b.api().status().queued,0);
  assert.equal(b.api().markEpisode(e.media_key,e.episode_key,false),true);
  assert.equal(b.api().getResume(e.media_key),null);
+});
+
+test('rolling back either runtime preserves Netlify playback and cannot create new cloud HDRezka events',()=>{
+ for(const oldSync of [true,false]){
+  const h=harness({writer:true,oldSync,oldHd:!oldSync,installLegacy:true});
+  if(!oldSync)approve(h);
+  const p=h.prepare();h.context.__testPlay=p;
+  h.run('__launchHdrezka({page_url:"https://rezka.example.invalid/series/drama/777-test.html"},{title:"Test"},{id:"4",name:"Studio"},{id:"31"},{episode_id:"98"},__testPlay.url,__testPlay.__lsp_hdrezka_shadow_v1)');
+  h.player.emit('create',{data:p});h.player.emit('start',p);
+  h.clock(1020001);h.video.emit('timeupdate',{current:20,duration:200});
+  h.player.emit('destroy',{});h.api().sync();
+  assert.ok(h.requests.some(x=>x.includes('/v1/watch/progress')));
+  assert.equal(h.events.filter(e=>e.source_kind==='hdrezka').length,0);
+ }
 });
