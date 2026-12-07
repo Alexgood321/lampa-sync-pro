@@ -349,7 +349,9 @@ function selectResume(snapshot,media,approval,owner,device){
       if(d<1)return true;
       if(!running.observed){running.observed=true;inc('observed_timecode');}
       last.position_seconds=p;last.duration_seconds=d;
-      previewEvent(running,'progress',p,d);
+      if(!running.previewAt||Date.now()-running.previewAt>=20000){
+        running.previewAt=Date.now();previewEvent(running,'progress',p,d);
+      }
       if(!running.complete&&d>=60&&p/d>=0.9){running.complete=true;inc('threshold_observed');}
       return true;
     }
@@ -370,6 +372,9 @@ function selectResume(snapshot,media,approval,owner,device){
     }
     function previewEvent(ctx,kind,p,d){
       if(!alive(ctx)||!approval||!ctx.shape||!state.auth||ctx.phase==='external')return;
+      if(!ctx.rehearsedStart&&kind!=='started'){
+        ctx.rehearsedStart=true;previewEvent(ctx,'started',0,0);
+      }
       var c=ctx.candidate;
       var input={schema:1,kind:kind,media_key:c.media_key,episode_key:c.episode_key,
         source_recipe:c.source_recipe,position_seconds:p,duration_seconds:d,external:false};
@@ -382,13 +387,17 @@ function selectResume(snapshot,media,approval,owner,device){
       var e=Object.assign({},admitted.event,{event_id:uuid(),device_id:state.deviceId,
         device_seq:state.seq+1,base_revision:state.revision,playback_session_id:ctx.id});
       var result=pilotCore.planBatch(state.outbox.concat([e]),state.deviceId,state.revision);
-      preview={status:result.ok?'validated':'rejected',reason:result.reason||'',
+      var accepted=result.ok&&result.batch.some(function(item){return item.event_id===e.event_id;});
+      var deferred=result.ok&&result.remaining.some(function(item){return item.event_id===e.event_id;});
+      preview={status:accepted?'validated':deferred?'deferred':'rejected',
+        reason:result.reason||(accepted||deferred?'':'quarantined'),
         kind:kind,position_seconds:p,duration_seconds:d,production_write:false};
     }
     function resumeRecord(key,record){
       if(!enabled()||!approval||!record||record.source_kind!=='hdrezka'||
+        !Number.isSafeInteger(record.revision)||record.revision<1||
         record.watched_state!=='in_progress'||record.media_key!==key)return null;
-      var candidate=pilotCore.selectResume({resume_pointers:[record],source_progress:[record],
+      var candidate=pilotCore.selectResume({resume_pointers:[Object.assign({},record,{updated_revision:record.revision})],source_progress:[record],
         watch_state:[{media_key:key,episode_key:record.episode_key,state:record.watched_state}]},
         key,approval,state.userId,state.deviceId);
       return candidate;
