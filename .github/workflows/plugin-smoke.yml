@@ -5,11 +5,13 @@ on:
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'
+      - 'adapters/**'
       - '.github/workflows/plugin-smoke.yml'
   pull_request:
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'
+      - 'adapters/**'
       - '.github/workflows/plugin-smoke.yml'
 
 permissions:
@@ -26,6 +28,27 @@ jobs:
           node-version: '22'
       - name: Syntax
         run: node --check lampa-sync-pro.js
+      - name: HDRezka v1 contract (isolated)
+        run: node --test tests/hdrezka_contract_smoke.js
+      - name: Checkout pinned HDRezka diagnostic counterpart
+        uses: actions/checkout@v4
+        with:
+          repository: Alexgood321/lampa-hdrezka
+          ref: ddbe65a9c4306e1453ea34c0a14e13e734405161
+          path: .hdrezka-shadow-fixture
+          persist-credentials: false
+      - name: HDRezka cross-plugin SHADOW lifecycle
+        env:
+          HDREZKA_JS: .hdrezka-shadow-fixture/rezka.js
+        run: |
+          node --check "$HDREZKA_JS"
+          node --test tests/hdrezka_shadow_integration.js
+      - name: HDRezka full regression (pinned counterpart)
+        working-directory: .hdrezka-shadow-fixture
+        run: |
+          npm install --no-audit --ignore-scripts
+          npm run check
+          npm test
       - name: Auth / offline / capture
         run: node tests/plugin_smoke.js
       - name: Cloud card and TorrServer resume
