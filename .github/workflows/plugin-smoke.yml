@@ -45,6 +45,16 @@ jobs:
           ref: 93a6d8ded04c119140c54a5a89dbdd94d89b6475
           path: .hdrezka-shadow-fixture
           persist-credentials: false
+      - name: Checkout pinned NUM HDRezka overlay counterpart
+        uses: actions/checkout@v4
+        with:
+          repository: Alexgood321/lampa-plugins
+          ref: 789c986aa11a77db1bf3383e1abf72554780a0d2
+          path: .num-hdrezka-fixture
+          persist-credentials: false
+      - name: NUM regression and source overlay
+        working-directory: .num-hdrezka-fixture
+        run: node tests/num-series-smoke.cjs
       - name: HDRezka cross-plugin SHADOW lifecycle
         env:
           HDREZKA_JS: .hdrezka-shadow-fixture/rezka.js
