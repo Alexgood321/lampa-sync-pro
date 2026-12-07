@@ -65,6 +65,167 @@
       return v === true || v === 'true';
     } catch (e) { return def; }
   }
+
+  // SHADOW only: no calls to newEvent, RPC, Favorite or durable storage.
+  // This validator is copied from adapters/hdrezka-v1.cjs; CI checks parity.
+  var hdrezkaShadow = (function() {
+    /* HDREZKA_CONTRACT_BEGIN */
+// Pure, disconnected v1 contract. No player subscriptions, storage or network.
+// Canonical identity must be established by the future trusted resolver; this
+// validates its representation, not the truth of a TMDB/provider mapping.
+const VERSION = 1;
+const ID = /^[1-9]\d{0,11}$/;
+const ZERO_ID = /^(0|[1-9]\d{0,11})$/;
+const MEDIA = /^tmdb:(movie|tv):[1-9]\d{0,11}$/;
+const EPISODE = /^s(0|[1-9]\d{0,2}):e([1-9]\d{0,3})$/;
+const TYPES = new Set(['started','progress','paused','stopped','completed']);
+const FIELDS = ['schema','kind','media_key','episode_key','source_recipe',
+  'position_seconds','duration_seconds','external'];
+const RECIPE = ['film_id','season_id','episode_id','translator_id','voice_label'];
+function plain(x) {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
+  const proto = Object.getPrototypeOf(x);
+  return proto === Object.prototype || proto === null;
+}
+function exact(x, fields) {
+  return plain(x) && Reflect.ownKeys(x).length === fields.length &&
+    fields.every(k => Object.prototype.hasOwnProperty.call(x,k) &&
+      Object.prototype.hasOwnProperty.call(Object.getOwnPropertyDescriptor(x,k),'value'));
+}
+function matches(re,x) { return typeof x === 'string' && re.test(x); }
+function seconds(x) { return Number.isInteger(x) && x >= 0 && x <= 86400; }
+function reject(reason) { return {ok:false,reason}; }
+
+function validate(input) {
+  // All fields required; unknown fields (including URLs and auth data) rejected.
+  if (!exact(input,FIELDS) || input.schema !== VERSION) return reject('schema');
+  if (!TYPES.has(input.kind) || typeof input.external !== 'boolean') return reject('kind');
+  if (!matches(MEDIA,input.media_key)) return reject('media_identity');
+  const movie = input.media_key.indexOf('tmdb:movie:') === 0;
+  if (movie ? input.episode_key !== 'movie' : !matches(EPISODE,input.episode_key))
+    return reject('episode_identity');
+  const r = input.source_recipe;
+  if (!exact(r,RECIPE) || !matches(ID,r.film_id) ||
+      !matches(ZERO_ID,r.translator_id) ||
+      typeof r.voice_label !== 'string' || r.voice_label.length > 100 ||
+      /[\x00-\x1f\x7f]/.test(r.voice_label) || /(?:https?:\/\/|magnet:|bearer\s)/i.test(r.voice_label))
+    return reject('source_recipe');
+  if (movie ? (r.season_id !== '0' || r.episode_id !== '0') :
+      (!matches(ZERO_ID,r.season_id) || !matches(ID,r.episode_id)))
+    return reject('source_episode');
+  const p=input.position_seconds, d=input.duration_seconds;
+  if (!seconds(p) || !seconds(d) || (p>0 && d===0) || (d>0 && p>d+30))
+    return reject('timecode');
+  // No unsupported external progress or inferred completion in v1.
+  if (input.external && (input.kind!=='started' || p!==0 || d!==0))
+    return reject('external_untracked');
+  if (input.kind==='started' && (p!==0 || d!==0)) return reject('start_timecode');
+  if (input.kind==='completed' && (d<60 || p/d<0.9)) return reject('completion_evidence');
+  const event = {schema:VERSION,kind:input.kind,media_key:input.media_key,
+    episode_key:input.episode_key,source_kind:'hdrezka',
+    source_recipe:{film_id:r.film_id,season_id:r.season_id,episode_id:r.episode_id,
+      translator_id:r.translator_id,voice_label:r.voice_label},
+    position_seconds:p,duration_seconds:d};
+  // Sync Pro alone assigns event_id/device_id/device_seq/base_revision/session.
+  return {ok:true,event,external:input.external};
+}
+
+    /* HDREZKA_CONTRACT_END */
+    var pending=null, running=null, blocked=false;
+    var counts={}, last=null;
+    var MARK='__lsp_hdrezka_shadow_v1';
+    function inc(name){counts[name]=(counts[name]||0)+1;}
+    function clear(){pending=null;running=null;blocked=false;counts={};last=null;}
+    function enabled(){return !STOPPED && loaded && option('hdrezka_shadow',false);}
+    function marked(data){return !!data && Object.prototype.hasOwnProperty.call(data,MARK);}
+    function prepare(candidate) {
+      if(!enabled())return null;
+      pending=null;
+      try {
+        // Canonical identity is an unverified candidate, never a proven mapping.
+        if(!exact(candidate,['schema','media_key','episode_key','source_recipe']) ||
+          candidate.schema!==1) {inc('invalid');return null;}
+        var r=candidate.source_recipe;
+        if(!exact(r,RECIPE) || !matches(ID,r.film_id) ||
+          !matches(ZERO_ID,r.season_id) || !matches(ZERO_ID,r.episode_id) ||
+          !matches(ZERO_ID,r.translator_id) || typeof r.voice_label!=='string' ||
+          r.voice_label.length>100 || /[\x00-\x1f\x7f]/.test(r.voice_label) ||
+          /(?:https?:\/\/|magnet:|bearer\s)/i.test(r.voice_label)){
+          inc('invalid');return null;
+        }
+        var media=candidate.media_key, ep=candidate.episode_key;
+        if(typeof media!=='string'||typeof ep!=='string'||
+          (media!==''&&!matches(MEDIA,media))||
+          (ep!==''&&ep!=='movie'&&!matches(EPISODE,ep))){inc('invalid');return null;}
+        var recipe={film_id:r.film_id,season_id:r.season_id,episode_id:r.episode_id,
+          translator_id:r.translator_id,voice_label:r.voice_label};
+        var shape=validate({schema:1,kind:'started',media_key:media,episode_key:ep,
+          source_recipe:recipe,position_seconds:0,duration_seconds:0,external:false});
+        var id=uuid();if(!id){inc('invalid');return null;}
+        pending={id:id,at:Date.now(),owner:state.userId,device:state.deviceId,
+          candidate:{media_key:media,episode_key:ep,source_recipe:recipe},
+          shape:shape.ok,phase:'prepared'};
+        inc('prepared');return id;
+      }catch(ignore){inc('invalid');return null;}
+    }
+    function alive(ctx) {
+      return !!ctx && enabled() && ctx.owner===state.userId && ctx.device===state.deviceId;
+    }
+    function create(data){
+      running=null;blocked=marked(data);
+      var p=pending;pending=null;
+      if(!blocked)return false;
+      if(!alive(p)||p.id!==data[MARK]||Date.now()-p.at>120000||
+        Date.now()<p.at){if(enabled())inc('unmatched');return true;}
+      running=p;running.phase='created';inc('created');
+      return true;
+    }
+    function start(data,external){
+      if(!marked(data)&&!blocked)return false;
+      if(!marked(data)||!alive(running)||running.id!==data[MARK]||
+        running.phase!=='created'||Date.now()-running.at>120000){
+        if(enabled())inc('unmatched');return true;
+      }
+      running.phase=external?'external':'started';
+      inc(external?'external_handoff':'start_signal');
+      // Record only metadata and whether the v1 envelope is well-formed.
+      // No URLs, auth, opaque launch IDs, or user/device identifiers.
+      last={media_key:running.candidate.media_key,episode_key:running.candidate.episode_key,
+        film_id:running.candidate.source_recipe.film_id,
+        season_id:running.candidate.source_recipe.season_id,
+        episode_id:running.candidate.source_recipe.episode_id,
+        translator_id:running.candidate.source_recipe.translator_id,
+        mapping:'unverified',contract_shape:running.shape,
+        phase:running.phase,position_seconds:0,duration_seconds:0};
+      return true;
+    }
+    function time(e){
+      if(!blocked)return false;
+      if(!alive(running)||running.phase!=='started'||!e||!last)return true;
+      var p=e.current==null?e.time:e.current,d=e.duration;
+      // Do not turn missing/invalid timecodes into a real zero or completion.
+      if(typeof p!=='number'||typeof d!=='number'||!isFinite(p)||!isFinite(d)||
+        p<0||d<=0||p>86400||d>86400||p>d+30){inc('bad_timecode');return true;}
+      p=Math.round(p);d=Math.round(d);
+      if(d<1)return true;
+      if(!running.observed){running.observed=true;inc('observed_timecode');}
+      last.position_seconds=p;last.duration_seconds=d;
+      if(!running.complete&&d>=60&&p/d>=0.9){running.complete=true;inc('threshold_observed');}
+      return true;
+    }
+    function close(){
+      if(blocked&&alive(running)){inc('closed');if(last)last.phase='closed';}
+      running=null;blocked=false;
+    }
+    function report(){
+      var c={}, k;for(k in counts)if(Object.prototype.hasOwnProperty.call(counts,k))c[k]=counts[k];
+      var copy=null;if(last){copy={};for(k in last)if(Object.prototype.hasOwnProperty.call(last,k))copy[k]=last[k];}
+      return {schema:1,mode:enabled()?'SHADOW':'LEGACY',counts:c,last:copy};
+    }
+    return {api:{version:1,prepare:prepare,report:report},clear:clear,create:create,
+      start:start,time:time,close:close,marked:marked,blocked:function(){return blocked;}};
+  })();
+
   function snapshotState() {
     return { schema: 1, userId: state.userId, auth: state.auth, deviceId: state.deviceId,
       seq: state.seq, revision: state.revision, snapshot: state.snapshot,
@@ -175,6 +336,7 @@
   function storeAuth(data) {
     if (!data || !data.access_token || !data.refresh_token || !data.user || !validUUID(data.user.id)) return false;
     var user = str(data.user.id);
+    if(state.userId!==user)hdrezkaShadow.clear();
     if (state.userId && state.userId !== user) {
       realtimeStop();
       state.revision = 0;
@@ -336,6 +498,7 @@
     });
   }
   function logout() {
+    hdrezkaShadow.clear();
     finishResumeLoading();
     realtimeStop();
     stopOnlineResume();
@@ -733,15 +896,22 @@
     });
     subscribe(L.Player.listener,'create',function(e) {
       clearTorrPoll();
-      active = makeContext(e && e.data || e);
+      var d=e && e.data || e;
+      if(hdrezkaShadow.create(d)){active=null;staged=null;return;}
+      active = makeContext(d);
     });
     subscribe(L.Player.listener,'start',function(e) {
-      startCapture(e && e.data || e,false);
+      var d=e && e.data || e;
+      if(hdrezkaShadow.start(d,false))return;
+      startCapture(d,false);
     });
     subscribe(L.Player.listener,'external',function(e) {
-      startCapture(e && e.data || e,true);
+      var d=e && e.data || e;
+      if(hdrezkaShadow.start(d,true))return;
+      startCapture(d,true);
     });
     subscribe(L.Player.listener,'destroy',function() {
+      hdrezkaShadow.close();
       var ctx=active;
       clearTorrPoll();
       active=null;
@@ -758,7 +928,9 @@
       }
     });
     if (L.PlayerVideo && L.PlayerVideo.listener) {
-      subscribe(L.PlayerVideo.listener,'timeupdate',updateProgress);
+      subscribe(L.PlayerVideo.listener,'timeupdate',function(e){
+        if(!hdrezkaShadow.time(e))updateProgress(e);
+      });
       subscribe(L.PlayerVideo.listener,'pause',function() { checkpoint(active,'paused',true); });
       subscribe(L.PlayerVideo.listener,'ended',function() {
         if (!active || active.external) return;
@@ -2608,6 +2780,14 @@
       field:{name:'Отмечать предыдущую серию при запуске следующей',
         description:'Без таймкода: только соседние серии одного сезона; ручной сброс сохраняется'},
       onChange:function(v){L.Storage.set('lsp_auto_next_complete',v===true||v==='true');}});
+    L.SettingsApi.addParam({component:'lampa_sync_pro',
+      param:{name:'lsp_hdrezka_shadow',type:'trigger',default:false},
+      field:{name:'HDRezka: диагностика SHADOW',description:'Только локальная проверка событий, без записи в облако'},
+      onChange:function(v){L.Storage.set('lsp_hdrezka_shadow',v===true||v==='true');hdrezkaShadow.clear();}});
+    button('lsp_hdrezka_report','HDRezka: отчёт диагностики','Счётчики и последнее событие; без токенов',function(){
+      var r=hdrezkaShadow.api.report();
+      note(r.mode+' · '+JSON.stringify(r.counts)+(r.last?' · '+JSON.stringify(r.last):''));
+    });
     button('lsp_logout','Выйти и очистить кэш','Удаляет локальную очередь и сессию',
       logout);
   }
@@ -2660,6 +2840,7 @@
     sync(false);
   }
   function destroy() {
+    hdrezkaShadow.clear();
     cancelFastTorrentPreload();
     finishResumeLoading();
     STOPPED=true;
@@ -2697,7 +2878,7 @@
   win.LampaSyncPro={status:status,sync:function(){sync(true);},destroy:destroy,
     getResume:function(card){return findCachedResume(typeof card==='string'?card:mediaKey(card));},
     getEpisodeState:getEpisodeState,markEpisode:markEpisode,onChange:onStateChange,
-    importLegacy:importLegacyHistory};
+    importLegacy:importLegacyHistory,hdrezkaShadow:hdrezkaShadow.api};
   if (win.appready) boot();
   else subscribe(L.Listener,'app',function(e){if(e && e.type==='ready')boot();});
 })(typeof window==='undefined' ? null : window);
