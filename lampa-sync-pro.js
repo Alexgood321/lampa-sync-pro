@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.23-alpha | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.24-shadow | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,8 +12,8 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.23';
-  var CHANNEL = 'alpha';
+  var VERSION = '0.1.24';
+  var CHANNEL = 'shadow';
   var BASE = 'https://kkrmivgrnfqauvplccqm.supabase.co';
   var KEY = 'sb_publishable_mpmJzdr8DZM4kukXPAdKmw_6YDWl2VH';
   var STORE_KEY = 'lampa_sync_pro_local_v1';
@@ -2786,7 +2786,13 @@ function validate(input) {
       onChange:function(v){L.Storage.set('lsp_hdrezka_shadow',v===true||v==='true');hdrezkaShadow.clear();}});
     button('lsp_hdrezka_report','HDRezka: отчёт диагностики','Счётчики и последнее событие; без токенов',function(){
       var r=hdrezkaShadow.api.report();
-      note(r.mode+' · '+JSON.stringify(r.counts)+(r.last?' · '+JSON.stringify(r.last):''));
+      if(L.Select && typeof L.Select.show==='function'){
+        var rows=[{title:'Режим: '+r.mode}];
+        Object.keys(r.counts).forEach(function(k){rows.push({title:k+': '+r.counts[k]});});
+        if(r.last)Object.keys(r.last).forEach(function(k){rows.push({title:k+': '+String(r.last[k])});});
+        else rows.push({title:'Пока нет событий HDRezka'});
+        L.Select.show({title:'HDRezka · SHADOW',items:rows,onSelect:function(){}});
+      }else note(r.mode+' · '+JSON.stringify(r.counts)+(r.last?' · '+JSON.stringify(r.last):''));
     });
     button('lsp_logout','Выйти и очистить кэш','Удаляет локальную очередь и сессию',
       logout);
