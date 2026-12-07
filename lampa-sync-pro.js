@@ -25,7 +25,7 @@
   var networkBusy = false, refreshing = false, refreshWaiters = [];
   var lastSuccessfulSync = 0;
   var recoveryWritePending = false;
-  var hdrezkaQuarantine = [], pilotBinding=null, pilotApproval=null;
+  var hdrezkaQuarantine = [], pilotBinding=null, pilotApproval=null, pilotBindingPending=false;
   var retryAfter = 0, active = null, staged = null, currentFull = null;
   var lastTorrent = null, torrPoll = null, torrStatus = 'not_checked';
   var torrentResumeJob = null, torrentFocusJob = null;
@@ -282,10 +282,11 @@ function selectResume(snapshot,media,approval,owner,device){
       pilotBinding.owner===state.userId&&pilotBinding.device===state.deviceId&&pilotBinding.backupWaived===true);}
     function setPilot(on,done){
       if(!loaded||!state.auth||!validUUID(state.userId)||!validUUID(state.deviceId))return done(false);
-      if(on&&activeCloud())return done(false);
+      if(pilotBindingPending||(on&&activeCloud()))return done(false);
+      pilotBindingPending=true;
       pilotBinding=on?{owner:state.userId,device:state.deviceId,backupWaived:true}:null;
       if(on){L.Storage.set('lsp_hdrezka_shadow',true);restoreApproval();}
-      persistRecoveredQueue(function(err){if(err&&on){pilotBinding=null;save();}done(!err);});
+      persistRecoveredQueue(function(err){pilotBindingPending=false;if(err&&on){pilotBinding=null;save();}done(!err);});
     }
     function restoreApproval(){approval=pilotApproval;}
     function marked(data){return !!data && Object.prototype.hasOwnProperty.call(data,MARK);}
@@ -324,7 +325,7 @@ function selectResume(snapshot,media,approval,owner,device){
         ctx.owner===state.userId && ctx.device===state.deviceId;
     }
     function eligible(ctx){
-      return pilotEnabled() && !recoveryWritePending && alive(ctx) && !!approval &&
+      return pilotEnabled() && !pilotBindingPending && alive(ctx) && !!approval &&
         option('capture',true) && !!state.auth && ctx.shape &&
         state.outbox.length<=598 && hdrezkaQuarantine.length<100 &&
         pilotCore.matchesApproval({media_key:ctx.candidate.media_key,episode_key:ctx.candidate.episode_key,
