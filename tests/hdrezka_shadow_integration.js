@@ -11,15 +11,18 @@ assert.ok(hd.includes('    bootstrap();\n})();'));
 const hdSource=hd.replace('    bootstrap();\n})();',
   '    window.__prepareHdrezka=rezkaShadowPrepare;\n})();');
 
-function harness({enabled=true,loadHdFirst=false}={}){
+function harness({enabled=true,loadHdFirst=false,writer=false,saved=null}={}){
   const settings={},local={},requests=[],events=[],notices=[];
   const storage={lsp_hdrezka_shadow:enabled};
   const user='11111111-1111-4111-8111-111111111111';
   const device='22222222-2222-4222-8222-222222222222';
   let clock=1000000,rev=0,random=0;
+  let pushFailure=null,persistenceFailure=false;
+  const attempts=[];
   local.lampa_sync_pro_local_v1=JSON.stringify({schema:1,userId:user,deviceId:device,
     auth:{access_token:'synthetic-jwt',refresh_token:'synthetic-refresh',expires_at:999999999,email:'test@example.invalid'},
     seq:0,revision:0,outbox:[],snapshot:null});
+  if(saved){local.lampa_sync_pro_local_v1=saved;const x=JSON.parse(saved);rev=x.revision;random=1000;}
   function bus(){const m={};return{follow(k,fn){(m[k]|| (m[k]=[])).push(fn);},
     remove(k,fn){m[k]=(m[k]||[]).filter(f=>f!==fn);},
     emit(k,e){(m[k]||[]).slice().forEach(fn=>fn(e));},count(k){return(m[k]||[]).length;}};}
@@ -31,7 +34,10 @@ function harness({enabled=true,loadHdFirst=false}={}){
     requests.push(this.url);let response={status:'ok'};
     if(this.url.includes('lsp_sync_snapshot'))response={status:'ok',revision:rev,watch_state:[],source_progress:[],resume_pointers:[]};
     if(this.url.includes('lsp_sync_push')){
-      const batch=JSON.parse(body).p_events;events.push(...batch);rev+=batch.length;
+      const batch=JSON.parse(body).p_events;attempts.push(batch);
+      if(pushFailure){const err=pushFailure;pushFailure=null;if(err==='network'){this.onerror();return;}
+        this.status=400;this.responseText=JSON.stringify({code:'P0001',message:err});this.onload();return;}
+      events.push(...batch);rev+=batch.length;
       response={status:'ok',revision:rev,accepted:batch.length,duplicates:0,ignored:0};
     }
     this.status=200;this.responseText=JSON.stringify(response);this.onload();
@@ -40,14 +46,16 @@ function harness({enabled=true,loadHdFirst=false}={}){
   const context=vm.createContext({console:{log(){}},URL,XMLHttpRequest:XHR,
     Date:{now:()=>clock},setTimeout(){return 1;},clearTimeout(){},setInterval(){return 1;},clearInterval(){},
     appready:true,navigator:{userAgent:'test'},crypto:{getRandomValues(a){random++;for(let i=0;i<a.length;i++)a[i]=(random*17+i*31)&255;return a;}},
-    localStorage:{getItem:k=>local[k]||null,setItem:(k,v)=>{local[k]=String(v);}},
+    localStorage:{getItem:k=>local[k]||null,setItem:(k,v)=>{if(persistenceFailure)throw Error('storage error');local[k]=String(v);}},
     Lampa:{Listener:listener,Player:{listener:player},PlayerVideo:{listener:video},Timeline:{listener:timeline},
       Storage:{get:(k,d)=>Object.hasOwn(storage,k)?storage[k]:d,set:(k,v)=>{storage[k]=v;}},
       SettingsApi:{addComponent(){},addParam(p){settings[p.param.name]=p;}},
       Noty:{show(t){notices.push(String(t));}}}});
   context.window=context;
   function run(src){return vm.runInContext(src,context,{timeout:5000});}
-  if(loadHdFirst){run(hdSource);run(sync);}else{run(sync);run(hdSource);}
+  const runtime=writer?sync.replace('var HDREZKA_PILOT_WRITE_ENABLED = false;','var HDREZKA_PILOT_WRITE_ENABLED = true;'):sync;
+  if(writer)assert.notEqual(runtime,sync,'test-only writer unlock must match exactly');
+  if(loadHdFirst){run(hdSource);run(runtime);}else{run(runtime);run(hdSource);}
   function prepare(overrides='{}',info='{}',season='{}',episode='{}'){
     return run('(()=>{const play={url:"https://cdn.example.invalid/secret"};'+
       '__prepareHdrezka(Object.assign({film_id:"777",is_series:true},'+info+'),'+
@@ -57,7 +65,7 @@ function harness({enabled=true,loadHdFirst=false}={}){
   }
   return {context,run,prepare,player,video,listener,settings,storage,requests,events,local,notices,
     report:()=>context.LampaSyncPro.hdrezkaShadow.report(),api:()=>context.LampaSyncPro,
-    clock:(v)=>{clock=v;}};
+    clock:(v)=>{clock=v;},attempts,failPush:v=>{pushFailure=v;},failPersistence:v=>{persistenceFailure=v;}};
 }
 function begin(h,p,external=false){h.player.emit('create',{data:p});h.player.emit(external?'external':'start',p);}
 test('embedded validator exactly matches the tested pure contract',()=>{
@@ -179,4 +187,76 @@ test('browser pilot core parity and rehearsal never writes or mutates shared que
   assert.equal(h.report().preview,null);
   h.settings.lsp_hdrezka_shadow.onChange(false);
   assert.equal(h.report().preview,null);assert.equal(h.api().status().queued,0);
+});
+
+function approve(h){
+  let dialog;
+  h.context.Lampa.Select={show(o){dialog=o;}};
+  let p=h.prepare();begin(h,p);
+  h.video.emit('timeupdate',{current:20,duration:200});h.player.emit('destroy',{});
+  h.settings.lsp_hdrezka_approve_preview.onChange();
+  assert.ok(dialog.items[1].confirm);dialog.onSelect(dialog.items[1]);
+}
+function finishNative(h,position=50){
+  const p=h.prepare();begin(h,p);
+  h.video.emit('timeupdate',{current:position,duration:200});
+  h.player.emit('destroy',{});
+}
+function legacyTorrent(h){
+  const file={card:{source:'tmdb',media_type:'tv',id:987,name:'Other series'},torrent_hash:'0123456789abcdef0123456789abcdef01234567',id:1,path:'S01E01.mkv',season:1,episode:1,url:'https://example.invalid/torrent'};
+  h.listener.emit('torrent_file',{type:'onenter',element:file});begin(h,file);
+  h.video.emit('timeupdate',{current:30,duration:200});h.player.emit('destroy',{});
+}
+test('locked branch cannot enqueue HDRezka even after explicit local approval',()=>{
+  const h=harness();approve(h);finishNative(h);h.api().sync();
+  assert.equal(h.api().status().queued,0);assert.equal(h.events.length,0);
+  assert.equal(h.report().preview.production_write,false);
+});
+test('CI-only writer commits one atomic paired start and final native checkpoint; external does not write',()=>{
+  const h=harness({writer:true});approve(h);finishNative(h);
+  assert.equal(h.api().status().queued,2);
+  const saved=JSON.parse(h.local.lampa_sync_pro_local_v1);
+  assert.equal(saved.outbox.length,2);
+  assert.equal(saved.outbox[0].kind,'started');assert.equal(saved.outbox[1].kind,'stopped');
+  assert.equal(saved.outbox[0].playback_session_id,saved.outbox[1].playback_session_id);
+  assert.equal(saved.outbox[0].base_revision,saved.outbox[1].base_revision);
+  assert.equal(saved.outbox[1].position_seconds,50);
+  h.api().sync();assert.equal(h.attempts.length,1);assert.equal(h.attempts[0].length,2);
+  assert.equal(h.api().status().queued,0);assert.equal(h.events.length,2);
+  const p=h.prepare();begin(h,p,true);h.video.emit('timeupdate',{current:190,duration:200});h.player.emit('destroy',{});
+  assert.equal(h.api().status().queued,0);
+});
+test('network failure retains same event IDs across retry and restart',()=>{
+  const h=harness({writer:true});approve(h);finishNative(h);h.failPush('network');h.api().sync();
+  assert.equal(h.api().status().queued,2);assert.equal(h.events.length,0);
+  const saved=h.local.lampa_sync_pro_local_v1, first=h.attempts[0].map(e=>e.event_id);
+  const restarted=harness({writer:true,saved});restarted.api().sync();
+  assert.deepEqual(restarted.attempts[0].map(e=>e.event_id),first);
+  assert.equal(restarted.api().status().queued,0);
+});
+test('deterministic HDRezka recipe rejection quarantines pair without blocking following Torrent',()=>{
+  const h=harness({writer:true});approve(h);finishNative(h);legacyTorrent(h);
+  h.failPush('invalid_hdrezka_recipe');h.api().sync();
+  assert.equal(h.api().status().queued,0);assert.equal(h.api().status().hdrezkaQuarantined,2);
+  assert.ok(h.events.length>0&&h.events.every(e=>e.source_kind==='torrent'));
+  const saved=JSON.parse(h.local.lampa_sync_pro_local_v1);
+  assert.equal(saved.hdrezkaQuarantine.length,2);
+  assert.equal(saved.hdrezkaQuarantine[0].reason,'invalid_hdrezka_recipe');
+  assert.equal(h.attempts[0].length,2);assert.ok(h.attempts[1].every(e=>e.source_kind==='torrent'));
+});
+test('failed durable persistence prevents any RPC push and keeps pair in queue',()=>{
+  const h=harness({writer:true});approve(h);finishNative(h);
+  h.failPersistence(true);h.api().sync();assert.equal(h.attempts.length,0);
+  assert.equal(h.api().status().queued,2);
+  h.failPersistence(false);h.api().sync();assert.equal(h.attempts.length,1);
+  assert.equal(h.api().status().queued,0);
+});
+test('local reset blocks new pair; account logout cannot erase unsent native pair',()=>{
+  const h=harness({writer:true});approve(h);
+  const p=h.prepare();begin(h,p);h.video.emit('timeupdate',{current:80,duration:200});
+  h.api().markEpisode('tmdb:tv:42','s2:e3',false);h.player.emit('destroy',{});
+  assert.equal(JSON.parse(h.local.lampa_sync_pro_local_v1).outbox.filter(e=>e.source_kind==='hdrezka').length,0);
+  h.api().sync();finishNative(h);assert.equal(h.api().status().queued,2);
+  h.settings.lsp_logout.onChange();assert.equal(h.api().status().authenticated,true);
+  assert.equal(h.api().status().queued,2);
 });
