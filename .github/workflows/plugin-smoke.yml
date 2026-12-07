@@ -43,7 +43,12 @@ jobs:
         run: |
           node --check "$HDREZKA_JS"
           node --test tests/hdrezka_shadow_integration.js
-          node --test .hdrezka-shadow-fixture/tests/watch-events.test.cjs .hdrezka-shadow-fixture/tests/online-lifecycle.test.cjs .hdrezka-shadow-fixture/tests/card-source-controls.test.cjs
+      - name: HDRezka full regression (pinned counterpart)
+        working-directory: .hdrezka-shadow-fixture
+        run: |
+          npm install --no-audit --ignore-scripts
+          npm run check
+          npm test
       - name: Auth / offline / capture
         run: node tests/plugin_smoke.js
       - name: Cloud card and TorrServer resume
