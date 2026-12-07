@@ -145,3 +145,38 @@ test('second launch supersedes pending marker; no attribution to other source or
   h.video.emit('timeupdate',{current:210,duration:100});
   assert.equal(h.report().counts.bad_timecode,2);
 });
+
+test('browser pilot core parity and rehearsal never writes or mutates shared queue',()=>{
+  const expected=fs.readFileSync(path.join(__dirname,'../adapters/hdrezka-pilot-v1.cjs'),'utf8')
+    .replace(/^'use strict';\s*/,'').replace("const {validate}=require('./hdrezka-v1.cjs');","")
+    .replace(/module\.exports=\{admit,preflight,planBatch,selectResume,matchesApproval\};\s*$/,'').trim();
+  assert.equal(sync.split('/* HDREZKA_PILOT_BEGIN */')[1].split('/* HDREZKA_PILOT_END */')[0].trim(),expected);
+  const h=harness();
+  let dialog;
+  h.context.Lampa.Select={show(o){dialog=o;}};
+  const p=h.prepare();begin(h,p);
+  h.video.emit('timeupdate',{current:20,duration:200});h.player.emit('destroy',{});
+  assert.equal(h.report().preview,null);
+  h.settings.lsp_hdrezka_approve_preview.onChange();
+  assert.ok(dialog.items[1].confirm);
+  dialog.onSelect(dialog.items[1]);
+  assert.equal(h.report().counts.operator_approval,1);
+  const before=h.requests.length;
+  const q=h.prepare();begin(h,q);
+  h.video.emit('timeupdate',{current:50,duration:200});h.player.emit('destroy',{});
+  assert.equal(h.report().preview.status,'validated');
+  assert.equal(h.report().preview.kind,'stopped');
+  assert.equal(h.report().preview.position_seconds,50);
+  assert.equal(h.report().preview.production_write,false);
+  assert.equal(h.api().status().queued,0);assert.equal(h.requests.length,before);
+  assert.equal(h.events.length,0);
+  const other=h.prepare('{id:43}');begin(h,other);
+  h.video.emit('timeupdate',{current:60,duration:200});h.player.emit('destroy',{});
+  assert.equal(h.report().preview.status,'rejected');
+  assert.equal(h.report().preview.reason,'mapping_unverified');
+  const ext=h.prepare();begin(h,ext,true);
+  h.video.emit('timeupdate',{current:199,duration:200});
+  assert.equal(h.report().preview,null);
+  h.settings.lsp_hdrezka_shadow.onChange(false);
+  assert.equal(h.report().preview,null);assert.equal(h.api().status().queued,0);
+});
