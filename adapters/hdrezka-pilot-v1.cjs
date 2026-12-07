@@ -51,7 +51,7 @@ function matchesApproval(body,approval,owner,device){
 function admit(body,approval,gate){
   const checked=validate(body);
   if(!checked.ok)return checked;
-  if(!gate||gate.mode!=='PILOT'||gate.backupVerified!==true||
+  if(!gate||gate.mode!=='PILOT'||(gate.backupVerified!==true&&gate.backupWaived!==true)||
      gate.compatibleReadersVerified!==true||gate.queueVerified!==true)
     return {ok:false,reason:'pilot_locked'};
   if(!matchesApproval(checked.event,approval,gate.owner,gate.device))
