@@ -2,22 +2,47 @@
 const fs=require('node:fs'),vm=require('node:vm'),test=require('node:test'),assert=require('node:assert/strict');
 const src=fs.readFileSync(require.resolve('../lampa-sync-pro.js'),'utf8');
 const body=src.slice(src.indexOf('  var universalFavorites=(function(){'),src.indexOf('  function registerSettings() {'));
-function fixture(){
- const db=new Map(),reports=[],notes=[],timers=new Map(),calls=[];
+function fixture(opts={}){
+ const db=new Map(),reports=[],notes=[],timers=new Map(),calls=[],cloudCalls=[],posts=[];let queueState=null,revision=42,rows=[];
  let seq=0, items=[{sourceId:'123',title:'Film',year:'2025',kind:'movie'}],fault=false,cubFault=false,scope='source-a',observation=false,hangSource=false,hangCub=false,releaseSource=null,releaseCub=null;
  const state={auth:{},userId:'11111111-1111-1111-1111-111111111111',deviceId:'22222222-2222-2222-2222-222222222222'};
  const permit={sync:true,user:{id:5},profile:{id:1},token:'secret-test-token'};
- const adapter={version:1,context:()=>({scope}),scan:async()=>{calls.push('source');if(fault)throw Error('source_read_failed');if(hangSource)await new Promise(r=>{releaseSource=r;});return {scope,complete:true,authenticated:true,items,...(observation?{evidence:{mode:'observation'}}:{})};}};
+ const adapter={version:1,context:()=>({scope}),scan:async()=>{calls.push('source');if(fault)throw Error('source_read_failed');if(hangSource)await new Promise(r=>{releaseSource=r;});return {scope,complete:true,authenticated:true,items,...(observation?{evidence:{mode:'observation',unknownCounts:0,pathOnly:0,passes:2}}:{})};}};
+ if(opts.delivery)adapter.evidence=async id=>({sourceId:id,imdbId:opts.manual?null:'tt1234567',originalTitle:'Example'});
  const win={LampaHDRezkaUniversal:adapter,localStorage:{getItem:k=>db.has(k)?db.get(k):null,setItem:(k,v)=>db.set(k,v)}};
  const L={Account:{Permit:permit,Api:{load:async(p,opts,post)=>{calls.push(p);assert.equal(post,undefined);if(hangCub)await new Promise(r=>{releaseCub=r;});return cubFault?{}:{version:'42',bookmarks:[]};}}},Select:{show:r=>reports.push(r)}};
- const ctx={state,L,win,STOPPED:false,Date,JSON,Object,Array,Number,String,Error,validUUID:()=>true,note:s=>notes.push(s),
+ const card={source:'tmdb',id:900,title:'New',original_title:'Example',release_date:'2026-01-01',external_ids:{imdb_id:'tt1234567'}};
+ if(opts.delivery){
+   L.Api={sources:{tmdb:{get:(path,params,ok,err)=>{if(path.startsWith('find/'))ok({movie_results:[card],tv_results:[]});else if(path.startsWith('search/movie?'))ok({results:[card],total_pages:1});else if(path.startsWith('movie/900?'))ok(opts.mismatch?{...card,external_ids:{imdb_id:'tt9999999'}}:card);else err();}}}};
+   L.Account.Api.load=async(p,params,post)=>{
+      calls.push(p);
+      if(p==='bookmarks/add'){assert.equal(queueState,'attempted');posts.push(post);rows.push({type:'book',card_id:post.card_id,data:post.data});revision++;return {};}
+      assert.equal(p,'bookmarks/dump');return {version:revision,bookmarks:rows.slice()};
+   };
+ }
+ function cloudRequest(method,path,payload,credential,done){
+   assert.equal(path,'/rest/v1/rpc/lsp_us_v1');
+   const a=payload.p_action,d=payload.p_data;cloudCalls.push([a,d]);
+   const out=(status,extra={})=>done(null,{status,...extra});
+   if(a==='bind')return out('bound');
+   if(a==='seed')return out('seeded');
+   if(a==='status')return out('bound',{counts:queueState?{[queueState]:1}:{}});
+   if(a==='enqueue'){assert.equal(d.source_id,'124');assert.equal(d.media,'tmdb:movie:900');if(!queueState)queueState='pending';return out(queueState);}
+   if(a==='work')return out('work',{items:['pending','leased','attempted','uncertain'].includes(queueState)?[{media_key:'tmdb:movie:900',source_id:'124',state:queueState}]:[]});
+   if(a==='claim'){assert.equal(queueState,'pending');queueState='leased';return out('leased',{fence:1,lease_until:new Date(Date.now()+60000).toISOString()});}
+   if(a==='arm'){assert.equal(queueState,'leased');assert.equal(d.observation,'absent');queueState='attempted';return out('attempted',{fence:1,lease_until:new Date(Date.now()+60000).toISOString()});}
+   if(a==='finish'){assert.equal(queueState,'attempted');assert.equal(d.observation,'present');queueState='confirmed';return out('confirmed',{fence:1});}
+   if(a==='pause')return out('paused');
+   throw Error('unexpected cloud action '+a);
+ }
+ const ctx={state,L,win,STOPPED:false,Date,JSON,Object,Array,Number,String,Error,validUUID:()=>true,note:s=>notes.push(s),token:cb=>cb(null,'fixture'),request:cloudRequest,
  setTimeout:(f,n)=>{timers.set(++seq,{f,n});return seq;},clearTimeout:id=>timers.delete(id)};
  vm.createContext(ctx);vm.runInContext(body+'\nthis.pilot=universalFavorites;',ctx);
  const pilot=ctx.pilot,read=()=>JSON.parse([...db.values()][0]||'null');
  const tick=()=>new Promise(resolve=>setImmediate(resolve));
  async function enable(){pilot.toggle();reports.at(-1).onSelect({enable:true});await tick();}
  async function scan(){pilot.scan();await tick();}
- return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x,hangSource:x=>hangSource=x,hangCub:x=>hangCub=x,releaseSource:()=>releaseSource&&releaseSource(),releaseCub:()=>releaseCub&&releaseCub(),tick,fire:ms=>{const e=[...timers].find(([id,v])=>v.n===ms);assert.ok(e,'timer exists '+ms);timers.delete(e[0]);e[1].f();}};
+ return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,cloudCalls,posts,getQueue:()=>queueState,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x,hangSource:x=>hangSource=x,hangCub:x=>hangCub=x,releaseSource:()=>releaseSource&&releaseSource(),releaseCub:()=>releaseCub&&releaseCub(),tick,fire:ms=>{const e=[...timers].find(([id,v])=>v.n===ms);assert.ok(e,'timer exists '+ms);timers.delete(e[0]);e[1].f();}};
 }
 test('existing Sync Pro registers pilot, off by default and no startup traffic',()=>{const f=fixture();f.pilot.start();assert.equal(f.calls.length,0);assert.equal(f.timers.size,0);assert.match(src,/universalFavorites\.start\(\)/);});
 test('baseline emits zero pending additions',async()=>{const f=fixture();await f.enable();assert.deepEqual(f.read().members,['123']);assert.deepEqual(f.read().pending,[]);assert.deepEqual(f.calls,['source','bookmarks/dump']);assert.ok(!JSON.stringify(f.read()).includes('secret-test-token'));});
@@ -39,3 +64,9 @@ test('disabled manual scan shows exactly one report',async()=>{const f=fixture()
 
 test('embedded readback and delivery are exact tested factories',()=>{const r=fs.readFileSync(require.resolve('../adapters/universal-read-v1.cjs'),'utf8'),d=fs.readFileSync(require.resolve('../adapters/universal-cub-delivery-v1.cjs'),'utf8');assert.equal(src.split('/* UNIVERSAL_READ_BEGIN */')[1].split('/* UNIVERSAL_READ_END */')[0].trim(),r.slice(r.indexOf('function createReadAdapters(){'),r.lastIndexOf('module.exports')).trim());assert.equal(src.split('/* UNIVERSAL_DELIVERY_BEGIN */')[1].split('/* UNIVERSAL_DELIVERY_END */')[0].trim(),d.slice(d.indexOf('function createExecutor('),d.lastIndexOf('module.exports')).trim());});
 test('default observation is read-only and no delivery enabled by previous local flag absence',async()=>{const f=fixture();await f.enable();assert.equal(f.read().deliveryEnabled,false);assert.deepEqual(f.calls,['source','bookmarks/dump']);});
+
+async function enrollDelivery(f){f.pilot.toggleDelivery();const r=f.reports.at(-1);assert.match(r.title,/Включить доставку/);await r.onSelect({enable:true});await f.tick();}
+async function newFavorite(f){await f.enable();f.setItems([{sourceId:'123',title:'Film',year:'2025',kind:'movie'},{sourceId:'124',title:'New',year:'2026',kind:'movie'}]);await f.scan();assert.equal(f.read().pending.length,1);}
+test('runtime native external match, durable cloud enqueue, arm and exact CUB receipt',async()=>{const f=fixture({delivery:true});f.setObservation(true);await newFavorite(f);assert.equal(f.posts.length,0);await enrollDelivery(f);assert.equal(f.getQueue(),'confirmed');assert.equal(f.read().pending.length,0);assert.equal(f.posts.length,1);assert.equal(f.cloudCalls.find(x=>x[0]==='enqueue')[1].evidence,'verified_external_id');await f.scan();assert.equal(f.posts.length,1);});
+test('runtime title-only match requires explicit manual approval',async()=>{const f=fixture({delivery:true,manual:true});f.setObservation(true);await newFavorite(f);await enrollDelivery(f);assert.equal(f.posts.length,0);f.pilot.report();let r=f.reports.at(-1);r.onSelect(r.items.find(x=>x.reviewId==='124'));await f.tick();r=f.reports.at(-1);const choice=r.items.find(x=>Number.isInteger(x.index));assert.ok(choice);r.onSelect(choice);r=f.reports.at(-1);await r.onSelect(r.items.find(x=>x.approve));await f.tick();assert.equal(f.posts.length,1);assert.equal(f.cloudCalls.find(x=>x[0]==='enqueue')[1].evidence,'manual_confirmed');});
+test('runtime reverse external ID mismatch does not send',async()=>{const f=fixture({delivery:true,mismatch:true});f.setObservation(true);await newFavorite(f);await enrollDelivery(f);assert.equal(f.posts.length,0);assert.equal(f.read().pending.length,1);});
