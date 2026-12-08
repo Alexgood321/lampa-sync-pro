@@ -3465,6 +3465,7 @@ function createMetadataResolver(){
     const queries=[detail.originalTitle.trim(),...aliases].filter((x,i,a)=>a.findIndex(y=>norm(y)===norm(x))===i);
     if(queries.length>4)return null;
     const hits=new Map();
+    let originalHit=false,aliasHit=false;
     const kind=item.kind;
     for(const q of queries){
       let pages=null,total=null,received=0;
@@ -3472,8 +3473,8 @@ function createMetadataResolver(){
       for(let page=1;page<=(pages===null?1:pages);page++){
         if(!valid())return null;
         const r=await get("search/"+kind+"?query="+encodeURIComponent(q)+(kind==="movie"?"&year=":"&first_air_date_year=")+item.year+"&page="+page);
-        if(!valid()||!r||!Array.isArray(r.results)||!integer(r.page)||r.page!==page||!integer(r.total_pages)||r.total_pages<1||r.total_pages>3||
-            !integer(r.total_results)||r.total_results<1||r.total_results>60||
+        if(!valid()||!r||!Array.isArray(r.results)||!integer(r.page)||r.page!==page||!integer(r.total_pages)||r.total_pages>3||
+            !integer(r.total_results)||r.total_results>60||(r.total_results>0&&r.total_pages<1)||
             (pages!==null&&(pages!==r.total_pages||total!==r.total_results)))return null;
         pages=r.total_pages;total=r.total_results;
         for(const row of r.results){
@@ -3485,9 +3486,11 @@ function createMetadataResolver(){
           hits.set(id,row);matched.add(id);
         }
       }
-      if(received!==total||matched.size!==1)return null;
+      if(received!==total||matched.size>1)return null;
+      if(norm(q)===original){if(matched.size!==1)return null;originalHit=true;}
+      else if(matched.size===1)aliasHit=true;
     }
-    if(hits.size!==1||!valid())return null;
+    if(hits.size!==1||!originalHit||!valid())return null;
     const [id,hit]=[...hits][0];
     const full=await get(kind+"/"+id+"?append_to_response=external_ids,credits,alternative_titles");
     if(!valid()||!full||cardId(full)!==id||yearOf(full,kind)!==item.year||origOf(full,kind)!==original||
@@ -3509,8 +3512,8 @@ function createMetadataResolver(){
     // Reject contradictory independent metadata rather than falling back.
     if(directors.length&&crew.length&&!directorMatch)return null;
     if(durationKnown&&!runtimeMatch)return null;
-    if(!localMatch&&!(directorMatch&&runtimeMatch))return null;
-    return {card:full,kind:kind,media:"tmdb:"+kind+":"+id,method:localMatch?"original_local_year":"original_director_runtime"};
+    if(!(localMatch&&aliasHit)&&!(directorMatch&&runtimeMatch))return null;
+    return {card:full,kind:kind,media:"tmdb:"+kind+":"+id,method:localMatch&&aliasHit?"original_local_year":"original_director_runtime"};
   }
   return Object.freeze({resolve});
 }
