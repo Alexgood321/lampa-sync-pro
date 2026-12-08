@@ -36,6 +36,8 @@ jobs:
         run: node --check lampa-sync-pro.js
       - name: HDRezka v1 contract (isolated)
         run: node --test tests/hdrezka_contract_smoke.js
+      - name: Universal sync pure planner
+        run: node --test tests/universal-sync-v1.test.cjs
       - name: HDRezka pilot safety core
         run: node --test tests/hdrezka_pilot_gates.test.cjs
       - name: Checkout pinned HDRezka diagnostic counterpart
