@@ -47,7 +47,7 @@ select pg_temp.expect(public.lsp_us_stage_transition('status','cub1','book','tmd
 select pg_temp.expect(public.lsp_us_stage_transition('enqueue','cub1','book','tmdb:movie:100','hd1','event1'),'pending');
 do $$begin
   if has_schema_privilege(current_user,'lsp_universal_stage','USAGE') then raise exception 'private schema exposed';end if;
-  if has_table_privilege(current_user,'lsp_universal_stage.delivery','UPDATE') then raise exception 'direct update exposed';end if;
+  if has_table_privilege(current_user,(select c.oid from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='lsp_universal_stage' and c.relname='delivery'),'UPDATE') then raise exception 'direct update exposed';end if;
 end$$;
 reset role;
 do $$begin

@@ -10,3 +10,6 @@ Separate source event receipt and destination delivery row. Numeric alias lock s
 
 ## Next
 Add durable verified bindings, per-source snapshot/cursor + atomic event ingest, queue discovery/read-only status and executor, account fencing and expiry/clock bounds, concurrency tests using separate real transactions, source account discovery, backup + restore validation before any production migration. Need actual selected-card write receipt (HDRezka existing manual pilot), detailed history before/after actual native playback, KinoPub authenticated source diagnostic and HDRezka full source evidence. Do not enable automatic writes until the evidence gates pass. No changes to My Store or released runtime.
+
+## CI follow-up
+First SQL run installed the schema successfully and reached the privilege check; name-based has_table_privilege itself failed because the private schema is deliberately inaccessible. The regression now checks the relation by catalog OID without granting schema usage. Added a two-connection PostgreSQL test for concurrent claims and separate source receipts.
