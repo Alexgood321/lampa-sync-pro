@@ -8,6 +8,7 @@ on:
       - 'tests/*.cjs'
       - 'tests/*.sql'
       - 'supabase/migrations/**'
+      - 'supabase/prototypes/**'
       - 'adapters/**'
       - 'diagnostics/**'
       - '.github/workflows/plugin-smoke.yml'
@@ -18,6 +19,7 @@ on:
       - 'tests/*.cjs'
       - 'tests/*.sql'
       - 'supabase/migrations/**'
+      - 'supabase/prototypes/**'
       - 'adapters/**'
       - 'diagnostics/**'
       - '.github/workflows/plugin-smoke.yml'
@@ -154,3 +156,8 @@ jobs:
         run: psql -v ON_ERROR_STOP=1 -f tests/hdrezka_pilot_sql.sql
       - name: Existing SQL smoke
         run: psql -v ON_ERROR_STOP=1 -f tests/supabase_smoke.sql
+
+      - name: Universal queue stage schema (disposable only)
+        run: psql -v ON_ERROR_STOP=1 -f supabase/prototypes/universal_queue_stage.sql
+      - name: Universal queue state machine and authorization regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/universal_queue_stage.sql
