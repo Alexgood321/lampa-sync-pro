@@ -48,6 +48,8 @@ jobs:
         run: node --test tests/universal-read-v1.test.cjs
       - name: Universal CUB delivery state machine (synthetic transport)
         run: node --test tests/universal-cub-delivery-v1.test.cjs
+      - name: Universal favorites complete scan
+        run: node --test tests/universal-favorites-scan-v1.test.cjs
       - name: Universal sync pure planner
         run: node --test tests/universal-sync-v1.test.cjs
       - name: HDRezka pilot safety core
