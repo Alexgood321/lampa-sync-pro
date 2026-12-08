@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.30-pilot | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.31-pilot | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.30';
+  var VERSION = '0.1.31';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3128,8 +3128,14 @@ function selectResume(snapshot,media,approval,owner,device){
   // schema and binding have been approved/deployed. Local observations are
   // never treated as confirmed mappings or replayed as a bulk import.
   var universalFavorites=(function(){
-    var KEY='lsp_universal_favorites_observation_v1',running=false,timer=null,last='off',lastAt=0;
-    var INTERVAL=10*60*1000;
+    var KEY='lsp_universal_favorites_observation_v1',running=false,timer=null,last='off',lastAt=0,showWhenDone=false,startedAt=0,sourceJob=null;
+    var INTERVAL=10*60*1000,SOURCE_LIMIT=180000,CUB_LIMIT=20000;
+    function bounded(job,ms,code){
+      return new Promise(function(resolve,reject){
+        var settled=false,t=setTimeout(function(){if(!settled){settled=true;reject(Error(code));}},ms);
+        Promise.resolve(job).then(function(v){if(!settled){settled=true;clearTimeout(t);resolve(v);}},function(e){if(!settled){settled=true;clearTimeout(t);reject(e);}});
+      });
+    }
     function context(){
       var a=win.LampaHDRezkaUniversal,p=L.Account&&L.Account.Permit;
       if(STOPPED||!state.auth||!validUUID(state.userId)||!validUUID(state.deviceId)||
@@ -3186,7 +3192,7 @@ function selectResume(snapshot,media,approval,owner,device){
       var sourceReport=null;try{var a=win.LampaHDRezkaUniversal;if(a&&typeof a.report==='function')sourceReport=a.report();}catch(ignore){}
       var rows=[
         {title:'Режим: '+(d&&d.enabled?'автоматическое чтение (пилот)':'выключен')},
-        {title:'Статус: '+last},
+        {title:'Статус: '+last+(running&&startedAt?' · '+Math.floor((Date.now()-startedAt)/1000)+' сек.':'')},
         {title:'Базовая сверка: '+(d&&d.baseline?(d.observationOnly?'наблюдательная, без импорта':'создана'):'не выполнена')},
         {title:'Карточек HDRezka: '+(d?(Number.isSafeInteger(d.lastObservedCount)?d.lastObservedCount:d.members.length):0)},
         {title:'Новых карточек для сопоставления: '+(d?d.pending.length:0)},
@@ -3229,14 +3235,28 @@ function selectResume(snapshot,media,approval,owner,device){
       }catch(e){last=errorCode(e);note('Universal Sync: '+last);}
     }
     async function scan(show){
-      if(running||STOPPED)return;
+      if(STOPPED)return;
+      if(running){
+        if(show){showWhenDone=true;note('Universal Sync: сверка уже выполняется.');report();}
+        return;
+      }
       clearTimer();
       var d,c;
+      showWhenDone=!!show;
       try{
-        d=read();if(!d||!d.enabled){last='off';if(show)report();return;}
+        d=read();if(!d||!d.enabled){last='off';return;}
+        if(!show&&win.document&&win.document.visibilityState==='hidden')return;
         c=context();if(!c||JSON.stringify(d.binding)!==JSON.stringify(binding(c)))throw Error('scope_changed');
-        running=true;last='scanning';
-        var snap=await c.adapter.scan();
+        // A timed-out source request may still be unwinding; never start another
+        // scan until it settles. Only the read-only adapter is called.
+        if(sourceJob)throw Error('source_still_running');
+        running=true;startedAt=Date.now();last='scanning';
+        if(show)note('Universal Sync: проверка запущена. Читаем коллекции HDRezka.');
+        var job=Promise.resolve().then(function(){return c.adapter.scan();});
+        sourceJob=job;
+        function release(){if(sourceJob===job)sourceJob=null;}
+        job.then(release,release);
+        var snap=await bounded(job,SOURCE_LIMIT,'source_scan_timeout');
         if(!same(c)||!snap||snap.scope!==c.sourceScope||snap.complete!==true||snap.authenticated!==true||
             !Array.isArray(snap.items)||snap.items.length>20000)throw Error('snapshot_rejected');
         var items=Object.create(null);
@@ -3247,7 +3267,8 @@ function selectResume(snapshot,media,approval,owner,device){
           items[x.sourceId]={sourceId:x.sourceId,title:x.title,year:/^(19|20)\d{2}$/.test(x.year)?x.year:'',kind:x.kind};
         });
         // Verify current CUB session/read connectivity; never use cached Favorite data.
-        var raw=await L.Account.Api.load('bookmarks/dump',{dataType:'text'});
+        last='checking_cub';
+        var raw=await bounded(L.Account.Api.load('bookmarks/dump',{dataType:'text'}),CUB_LIMIT,'cub_read_timeout');
         if(!same(c))throw Error('scope_changed');
         if(typeof raw==='string'){if(raw.length>4000000)throw Error('cub_dump_invalid');raw=JSON.parse(raw.replace(/^\uFEFF/,''));}
         var v=raw&&raw.version;
@@ -3281,7 +3302,12 @@ function selectResume(snapshot,media,approval,owner,device){
           observationOnly:observation,lastObservedCount:Object.keys(items).length};
         saveJournal(next);last=observation?(d.baseline&&!rebaseline?'observation_ok':'observation_baseline_ok'):(d.baseline?'scan_ok':'baseline_ok');lastAt=Date.now();
       }catch(e){last=errorCode(e);}
-      finally{running=false;if(show&&!STOPPED)report();schedule();}
+      finally{
+        running=false;startedAt=0;lastAt=Date.now();
+        var showResult=showWhenDone;showWhenDone=false;
+        if(showResult&&!STOPPED){try{report();}catch(ignore){note('Universal Sync: '+last);}}
+        schedule();
+      }
     }
     function foreground(){
       if(running||STOPPED||Date.now()-lastAt<INTERVAL)return;
@@ -3289,7 +3315,7 @@ function selectResume(snapshot,media,approval,owner,device){
       if(d&&d.enabled)scan(false);
     }
     function start(){schedule();}
-    function stop(){clearTimer();}
+    function stop(){clearTimer();showWhenDone=false;}
     return {toggle:toggle,scan:function(){scan(true);},report:report,foreground:foreground,start:start,stop:stop};
   })();
 

@@ -4,12 +4,12 @@ const src=fs.readFileSync(require.resolve('../lampa-sync-pro.js'),'utf8');
 const body=src.slice(src.indexOf('  var universalFavorites=(function(){'),src.indexOf('  function registerSettings() {'));
 function fixture(){
  const db=new Map(),reports=[],notes=[],timers=new Map(),calls=[];
- let seq=0, items=[{sourceId:'123',title:'Film',year:'2025',kind:'movie'}],fault=false,cubFault=false,scope='source-a',observation=false;
+ let seq=0, items=[{sourceId:'123',title:'Film',year:'2025',kind:'movie'}],fault=false,cubFault=false,scope='source-a',observation=false,hangSource=false,hangCub=false,releaseSource=null,releaseCub=null;
  const state={auth:{},userId:'11111111-1111-1111-1111-111111111111',deviceId:'22222222-2222-2222-2222-222222222222'};
  const permit={sync:true,user:{id:5},profile:{id:1},token:'secret-test-token'};
- const adapter={version:1,context:()=>({scope}),scan:async()=>{calls.push('source');if(fault)throw Error('source_read_failed');return {scope,complete:true,authenticated:true,items,...(observation?{evidence:{mode:'observation'}}:{})};}};
+ const adapter={version:1,context:()=>({scope}),scan:async()=>{calls.push('source');if(fault)throw Error('source_read_failed');if(hangSource)await new Promise(r=>{releaseSource=r;});return {scope,complete:true,authenticated:true,items,...(observation?{evidence:{mode:'observation'}}:{})};}};
  const win={LampaHDRezkaUniversal:adapter,localStorage:{getItem:k=>db.has(k)?db.get(k):null,setItem:(k,v)=>db.set(k,v)}};
- const L={Account:{Permit:permit,Api:{load:async(p,opts,post)=>{calls.push(p);assert.equal(post,undefined);return cubFault?{}:{version:'42',bookmarks:[]};}}},Select:{show:r=>reports.push(r)}};
+ const L={Account:{Permit:permit,Api:{load:async(p,opts,post)=>{calls.push(p);assert.equal(post,undefined);if(hangCub)await new Promise(r=>{releaseCub=r;});return cubFault?{}:{version:'42',bookmarks:[]};}}},Select:{show:r=>reports.push(r)}};
  const ctx={state,L,win,STOPPED:false,Date,JSON,Object,Array,Number,String,Error,validUUID:()=>true,note:s=>notes.push(s),
  setTimeout:(f,n)=>{timers.set(++seq,{f,n});return seq;},clearTimeout:id=>timers.delete(id)};
  vm.createContext(ctx);vm.runInContext(body+'\nthis.pilot=universalFavorites;',ctx);
@@ -17,7 +17,7 @@ function fixture(){
  const tick=()=>new Promise(resolve=>setImmediate(resolve));
  async function enable(){pilot.toggle();reports.at(-1).onSelect({enable:true});await tick();}
  async function scan(){pilot.scan();await tick();}
- return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x};
+ return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x,hangSource:x=>hangSource=x,hangCub:x=>hangCub=x,releaseSource:()=>releaseSource&&releaseSource(),releaseCub:()=>releaseCub&&releaseCub(),tick,fire:ms=>{const e=[...timers].find(([id,v])=>v.n===ms);assert.ok(e,'timer exists '+ms);timers.delete(e[0]);e[1].f();}};
 }
 test('existing Sync Pro registers pilot, off by default and no startup traffic',()=>{const f=fixture();f.pilot.start();assert.equal(f.calls.length,0);assert.equal(f.timers.size,0);assert.match(src,/universalFavorites\.start\(\)/);});
 test('baseline emits zero pending additions',async()=>{const f=fixture();await f.enable();assert.deepEqual(f.read().members,['123']);assert.deepEqual(f.read().pending,[]);assert.deepEqual(f.calls,['source','bookmarks/dump']);assert.ok(!JSON.stringify(f.read()).includes('secret-test-token'));});
@@ -31,3 +31,8 @@ test('source removal cancels pending, never invokes mutation',async()=>{const f=
 test('observation baseline does not replay old favorites and reports uncertainty',async()=>{const f=fixture();f.setObservation(true);await f.enable();assert.equal(f.read().observationOnly,true);assert.equal(f.read().lastObservedCount,1);assert.equal(f.read().pending.length,0);assert.ok(f.reports.at(-1).items.some(x=>x.title.includes('наблюдательная')));});
 test('observations never delete previously seen membership or cancel a pending candidate on absence',async()=>{const f=fixture();f.setObservation(true);await f.enable();f.setItems([{sourceId:'124',title:'New',year:'2026',kind:'tv'}]);await f.scan();assert.equal(f.read().pending.length,1);f.setItems([]);await f.scan();assert.deepEqual(f.read().members,['123','124']);assert.equal(f.read().lastObservedCount,0);assert.equal(f.read().pending.length,1);f.setItems([{sourceId:'123',title:'Film',year:'2025',kind:'movie'}]);await f.scan();assert.equal(f.read().pending.length,1);});
 test('upgrade from old baseline does not report previously unobserved historical membership as new',async()=>{const f=fixture();await f.enable();f.setObservation(true);f.setItems([{sourceId:'124',title:'Other',year:'2025',kind:'movie'}]);await f.scan();assert.equal(f.read().observationOnly,true);assert.equal(f.read().pending.length,0);assert.deepEqual(f.read().members,['123','124']);});
+
+test('manual start immediately notifies and duplicate click displays active scan without restarting',async()=>{const f=fixture();f.hangSource(true);await f.enable();assert.ok(f.notes.some(n=>n.includes('проверка запущена')));await f.scan();assert.equal(f.calls.filter(x=>x==='source').length,1);assert.ok(f.reports.at(-1).items.some(x=>x.title.includes('scanning')));f.releaseSource();await f.tick();assert.ok(f.read().baseline);});
+test('source deadline shows failure and never advances baseline; no overlapping source call',async()=>{const f=fixture();f.hangSource(true);await f.enable();f.fire(180000);await f.tick();assert.equal(f.read().baseline,false);assert.ok(f.reports.at(-1).items.some(x=>x.title.includes('source_scan_timeout')));await f.scan();assert.ok(f.reports.at(-1).items.some(x=>x.title.includes('source_still_running')));assert.equal(f.calls.filter(x=>x==='source').length,1);f.releaseSource();await f.tick();assert.equal(f.read().baseline,false);f.hangSource(false);await f.scan();assert.equal(f.read().baseline,true);});
+test('CUB timeout preserves baseline and ignores late readback',async()=>{const f=fixture();f.hangCub(true);await f.enable();f.fire(20000);await f.tick();assert.equal(f.read().baseline,false);assert.ok(f.reports.at(-1).items.some(x=>x.title.includes('cub_read_timeout')));f.releaseCub();await f.tick();assert.equal(f.read().baseline,false);f.hangCub(false);await f.scan();assert.equal(f.read().baseline,true);});
+test('disabled manual scan shows exactly one report',async()=>{const f=fixture();await f.scan();assert.equal(f.reports.length,1);assert.equal(f.calls.length,0);});

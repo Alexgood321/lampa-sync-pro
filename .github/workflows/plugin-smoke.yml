@@ -1,7 +1,7 @@
 name: Lampa Sync Pro · plugin smoke
 on:
   push:
-    branches: [main, feature/universal-observation-report-20261208]
+    branches: [main, feature/universal-observation-report-20261208, feature/universal-scan-feedback-20261208]
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'
