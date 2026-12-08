@@ -3705,7 +3705,7 @@ function createMetadataResolver(){
       finally{deliveryBusy=false;}
     }
     async function review(sourceId){
-      if(running||deliveryBusy)return note('Universal Sync: сверка выполняется');
+      if(running||deliveryBusy||historyBusy||historyJob)return note('Universal Sync: сверка выполняется');
       var c=context();if(!c||!validObserved(c,sourceId))return note('Universal Sync: включи доставку и выполни свежую сверку');
       var d=read(),item=d.pending.find(function(x){return x.sourceId===sourceId;});if(!item)return;
       deliveryBusy=true;note('Universal Sync: ищем соответствие TMDB');
@@ -3718,11 +3718,11 @@ function createMetadataResolver(){
         var rows=choices.map(function(m,i){return {title:(m.card.title||m.card.name)+' / '+(m.card.original_title||m.card.original_name)+' · '+item.year+' · TMDB '+m.card.id,index:i};});
         rows.unshift({title:'HDRezka: '+item.title});
         L.Select.show({title:'Universal Sync · Выбор соответствия TMDB',items:rows,onSelect:function(x){
-          if(!x||!Number.isInteger(x.index)||!choices[x.index]||!validObserved(c,sourceId)||running||deliveryBusy)return;
+          if(!x||!Number.isInteger(x.index)||!choices[x.index]||!validObserved(c,sourceId)||running||deliveryBusy||historyBusy||historyJob)return;
           var selected=choices[x.index];
           L.Select.show({title:'Подтвердить соответствие и добавить в CUB?',items:[{title:'Отмена'},{title:'Подтвердить: '+(selected.card.title||selected.card.name),approve:true}],
             onSelect:async function(a){
-              if(!a||!a.approve||running||deliveryBusy||!validObserved(c,sourceId))return;
+              if(!a||!a.approve||running||deliveryBusy||historyBusy||historyJob||!validObserved(c,sourceId))return;
               deliveryBusy=true;deliveryStatus='manual_mapping';
               try{
                 await seed(c,await freshCub(c));await enqueue(c,item,selected,'manual_confirmed',null);await drain(c);
@@ -3734,7 +3734,7 @@ function createMetadataResolver(){
       finally{deliveryBusy=false;}
     }
     function toggleDelivery(){
-      if(running||deliveryBusy||historyBusy)return note('Universal Sync: сверка уже выполняется');
+      if(running||deliveryBusy||historyBusy||historyJob)return note('Universal Sync: сверка уже выполняется');
       var c=context(),d;try{d=read();}catch(ignore){return note('Universal Sync: журнал недоступен');}
       if(!c||!d||!d.enabled||!d.baseline||!c.adapter.evidence||JSON.stringify(d.binding)!==JSON.stringify(binding(c)))
         return note('Universal Sync: сначала выполни базовую сверку с HDRezka 1.7.20');
@@ -3888,7 +3888,7 @@ function createHistoryObservation(){
         if(!same(c))return;
         if(typeof raw==='string')raw=JSON.parse(raw);
         if(!raw||!Array.isArray(raw.history)||raw.history.length>1000)return;
-        historyDetailed={total:Number.isSafeInteger(Number(raw.total))?Number(raw.total):null,
+        historyDetailed={total:raw.total!=null&&Number.isSafeInteger(Number(raw.total))&&Number(raw.total)>=0?Number(raw.total):null,
           rows:raw.history.length,episodes:raw.history.filter(function(x){return x&&((x.season!=null&&x.episode!=null)||(x.last&&x.last.season!=null&&x.last.episode!=null)||(Array.isArray(x.episodes)&&x.episodes.length));}).length};
       }catch(ignore){historyDetailed=null;}
     }
@@ -4043,7 +4043,7 @@ function createHistoryObservation(){
       else note('Universal Sync: '+last);
     }
     function toggle(){
-      if(running||deliveryBusy)return note('Universal Sync: проверка уже выполняется');
+      if(running||deliveryBusy||historyBusy||historyJob)return note('Universal Sync: проверка уже выполняется');
       try{
         var d=read();
         if(d&&d.enabled){d.enabled=false;saveJournal(d);clearTimer();last='off';return note('Universal Sync: автоматическое чтение выключено');}

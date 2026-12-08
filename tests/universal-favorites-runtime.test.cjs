@@ -3,24 +3,45 @@ const fs=require('node:fs'),vm=require('node:vm'),test=require('node:test'),asse
 const src=fs.readFileSync(require.resolve('../lampa-sync-pro.js'),'utf8');
 const body=src.slice(src.indexOf('  var universalFavorites=(function(){'),src.indexOf('  function registerSettings() {'));
 function fixture(opts={}){
- const db=new Map(),reports=[],notes=[],timers=new Map(),calls=[],cloudCalls=[],posts=[];let queueState=null,revision=42,rows=[];
+ const db=new Map(),reports=[],notes=[],timers=new Map(),calls=[],cloudCalls=[],posts=[];let queueState=null,revision=42,rows=[],hPilot=false,hAuto=false,hBound=false,hRows=[],hQueue=new Map();
  let seq=0, items=[{sourceId:'123',title:'Film',year:'2025',kind:'movie'}],fault=false,cubFault=false,scope='source-a',observation=false,hangSource=false,hangCub=false,releaseSource=null,releaseCub=null;
  const state={auth:{},userId:'11111111-1111-1111-1111-111111111111',deviceId:'22222222-2222-2222-2222-222222222222'};
  const permit={sync:true,user:{id:5},profile:{id:1},token:'secret-test-token'};
  const adapter={version:1,context:()=>({scope}),scan:async()=>{calls.push('source');if(fault)throw Error('source_read_failed');if(hangSource)await new Promise(r=>{releaseSource=r;});return {scope,complete:true,authenticated:true,items,...(observation?{evidence:{mode:'observation',unknownCounts:0,pathOnly:0,passes:2}}:{})};}};
  if(opts.delivery)adapter.evidence=async id=>({sourceId:id,imdbId:opts.manual||opts.metadata?null:'tt1234567',originalTitle:opts.manual?'': 'Example',identityVerified:true,imdbConflict:false,directors:[],runtime:null});
+ const historyCards=[{source:'tmdb',id:901,title:'History One',original_title:'Original One',release_date:'2026-01-01',external_ids:{imdb_id:'tt7654321'}},{source:'tmdb',id:902,title:'History Two',original_title:'Original Two',release_date:'2026-02-01',external_ids:{imdb_id:'tt7654322'}}];
+ if(opts.history){adapter.history=async()=>({scope,authenticated:true,mode:'continue_observation',fullHistory:false,items:hRows});adapter.historyEvidence=async id=>({sourceId:id,imdbId:id==='125'?'tt7654321':'tt7654322',originalTitle:id==='125'?'Original One':'Original Two',identityVerified:true,imdbConflict:false,directors:[],runtime:null});}
  const win={LampaHDRezkaUniversal:adapter,localStorage:{getItem:k=>db.has(k)?db.get(k):null,setItem:(k,v)=>db.set(k,v)}};
  const L={Account:{Permit:permit,Api:{load:async(p,opts,post)=>{calls.push(p);assert.equal(post,undefined);if(hangCub)await new Promise(r=>{releaseCub=r;});return cubFault?{}:{version:'42',bookmarks:[]};}}},Select:{show:r=>reports.push(r)}};
  const card={source:'tmdb',id:900,title:'New',original_title:'Example',release_date:'2026-01-01',external_ids:{imdb_id:'tt1234567'}};
  if(opts.delivery){
-   L.Api={sources:{tmdb:{get:(path,params,ok,err)=>{if(path.startsWith('find/'))ok({movie_results:[card],tv_results:[]});else if(path.startsWith('search/movie?'))ok({results:[card],page:1,total_pages:1,total_results:1});else if(path.startsWith('movie/900?'))ok(opts.mismatch?{...card,external_ids:{imdb_id:'tt9999999'}}:card);else err();}}}};
+   L.Api={sources:{tmdb:{get:(path,params,ok,err)=>{if(opts.history&&path.startsWith('find/tt765432'))ok({movie_results:[historyCards[path.includes('tt7654321')?0:1]],tv_results:[]});else if(opts.history&&/^movie\/90[12]\?/.test(path))ok(historyCards[path.startsWith('movie/901')?0:1]);else if(path.startsWith('find/'))ok({movie_results:[card],tv_results:[]});else if(path.startsWith('search/movie?'))ok({results:[card],page:1,total_pages:1,total_results:1});else if(path.startsWith('movie/900?'))ok(opts.mismatch?{...card,external_ids:{imdb_id:'tt9999999'}}:card);else err();}}}};
    L.Account.Api.load=async(p,params,post)=>{
       calls.push(p);
-      if(p==='bookmarks/add'){assert.equal(queueState,'attempted');posts.push(post);rows.push({type:'book',card_id:post.card_id,data:post.data});revision++;return {};}
+      if(p==='bookmarks/add'){if(post.type==='history'){assert.equal(hQueue.get('tmdb:movie:'+post.card_id).state,'attempted');}else assert.equal(queueState,'attempted');posts.push(post);rows.push({type:post.type,card_id:post.card_id,data:post.data});revision++;return {};}
+      if(p.startsWith('history/list'))return {history:[],total:0};
       assert.equal(p,'bookmarks/dump');return {version:revision,bookmarks:rows.slice()};
    };
  }
  function cloudRequest(method,path,payload,credential,done){
+   if(path==='/rest/v1/rpc/lsp_us_history_v1'){
+     assert.ok(opts.history);const a=payload.p_action,d=payload.p_data;cloudCalls.push(['history:'+a,d]);const out=(status,extra={})=>done(null,{status,...extra});
+     if(a==='bind'){hBound=true;return out('bound',{pilot:hPilot,auto:hAuto});}
+     if(!hBound)return out('not_bound');
+     if(a==='seed')return out('seeded');
+     if(a==='status')return out('bound',{pilot:hPilot,auto:hAuto,counts:{confirmed:[...hQueue.values()].filter(x=>x.state==='confirmed').length}});
+     if(a==='lookup')return out('not_found');
+     if(a==='enable_auto'){assert.ok(hPilot);hAuto=true;return out('auto_enabled');}
+     if(a==='disable_auto'){hAuto=false;return out('auto_disabled');}
+     if(a==='enqueue'){assert.ok(d.mode==='manual'||hPilot&&hAuto&&d.source_date_ms>d.previous_scan_ms);if(!hQueue.has(d.media))hQueue.set(d.media,{media_key:d.media,source_id:d.source_id,state:'pending',mode:d.mode});return out(hQueue.get(d.media).state);}
+     if(a==='work')return out('work',{items:[...hQueue.values()].filter(x=>['pending','leased','attempted','uncertain'].includes(x.state))});
+     const j=hQueue.get(d.media);assert.ok(j,'queue item');
+     if(a==='claim'){assert.equal(j.state,'pending');j.state='leased';return out('leased',{fence:1,lease_until:new Date(Date.now()+60000).toISOString()});}
+     if(a==='arm'){assert.equal(j.state,'leased');assert.equal(d.observation,'absent');j.state='attempted';return out('attempted',{fence:1,lease_until:new Date(Date.now()+60000).toISOString()});}
+     if(a==='finish'){assert.equal(j.state,'attempted');assert.equal(d.observation,'present');j.state='confirmed';if(j.mode==='manual')hPilot=true;return out('confirmed',{fence:1});}
+     if(a==='pause'){hAuto=false;return out('paused');}
+     throw Error('unexpected history action '+a);
+   }
    assert.equal(path,'/rest/v1/rpc/lsp_us_v1');
    const a=payload.p_action,d=payload.p_data;cloudCalls.push([a,d]);
    const out=(status,extra={})=>done(null,{status,...extra});
@@ -42,7 +63,7 @@ function fixture(opts={}){
  const tick=()=>new Promise(resolve=>setImmediate(resolve));
  async function enable(){pilot.toggle();reports.at(-1).onSelect({enable:true});await tick();}
  async function scan(){pilot.scan();await tick();}
- return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,cloudCalls,posts,getQueue:()=>queueState,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x,hangSource:x=>hangSource=x,hangCub:x=>hangCub=x,releaseSource:()=>releaseSource&&releaseSource(),releaseCub:()=>releaseCub&&releaseCub(),tick,fire:ms=>{const e=[...timers].find(([id,v])=>v.n===ms);assert.ok(e,'timer exists '+ms);timers.delete(e[0]);e[1].f();}};
+ return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,cloudCalls,posts,hQueue,setHistory:x=>hRows=x,readHistory:()=>JSON.parse(db.get('lsp_universal_history_observation_v1')||'null'),getQueue:()=>queueState,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x,hangSource:x=>hangSource=x,hangCub:x=>hangCub=x,releaseSource:()=>releaseSource&&releaseSource(),releaseCub:()=>releaseCub&&releaseCub(),tick,fire:ms=>{const e=[...timers].find(([id,v])=>v.n===ms);assert.ok(e,'timer exists '+ms);timers.delete(e[0]);e[1].f();}};
 }
 test('existing Sync Pro registers pilot, off by default and no startup traffic',()=>{const f=fixture();f.pilot.start();assert.equal(f.calls.length,0);assert.equal(f.timers.size,0);assert.match(src,/universalFavorites\.start\(\)/);});
 test('baseline emits zero pending additions',async()=>{const f=fixture();await f.enable();assert.deepEqual(f.read().members,['123']);assert.deepEqual(f.read().pending,[]);assert.deepEqual(f.calls,['source','bookmarks/dump']);assert.ok(!JSON.stringify(f.read()).includes('secret-test-token'));});
@@ -75,3 +96,30 @@ test('metadata resolver is embedded exactly',()=>{const r=fs.readFileSync(requir
 test('runtime auto maps exact bilingual metadata without a manual confirmation',async()=>{const f=fixture({delivery:true,metadata:true});f.setObservation(true);await newFavorite(f);await enrollDelivery(f);assert.equal(f.getQueue(),'confirmed');assert.equal(f.posts.length,1);assert.equal(f.cloudCalls.find(x=>x[0]==='enqueue')[1].evidence,'matched_metadata');});
 
 test('history observation factory is embedded exactly and separate settings are registered',()=>{const r=fs.readFileSync(require.resolve('../adapters/universal-history-observation.cjs'),'utf8');assert.equal(src.split('/* UNIVERSAL_HISTORY_BEGIN */')[1].split('/* UNIVERSAL_HISTORY_END */')[0].trim(),r.slice(r.indexOf('function createHistoryObservation(){'),r.lastIndexOf('module.exports')).trim());assert.match(src,/lsp_universal_history.*universalFavorites\.historyReport/);});
+
+const hrow=(id,extra={})=>({rowId:'videosave_'+id,sourceId:String(id),title:id===125?'History One':id===126?'History Two':'Old',year:'2026',kind:'movie',season:null,episode:null,voice:'Studio',dateLabel:'Today',watchedMarker:false,sourceDateMs:null,...extra});
+async function historyMenu(f,action){f.pilot.historyReport();const r=f.reports.at(-1),x=r.items.find(i=>i.action===action);assert.ok(x);await r.onSelect(x);await f.tick();}
+async function historyApprove(f){const r=f.reports.at(-1),x=r.items.find(i=>i.approve);assert.ok(x);await r.onSelect(x);await f.tick();}
+async function historySetup(f){
+ f.setObservation(true);await f.enable();await enrollDelivery(f);f.setHistory([hrow(123)]);
+ await historyMenu(f,'toggle');await historyApprove(f);
+ assert.equal(f.readHistory().revision,1);assert.equal(f.readHistory().pending.length,0);assert.equal(f.posts.length,0);
+}
+test('real history runtime baseline, explicit manual pilot, then automatic new history with verified date',async()=>{
+ const f=fixture({delivery:true,history:true});await historySetup(f);
+ f.setHistory([hrow(123),hrow(125)]);await historyMenu(f,'scan');assert.equal(f.readHistory().pending.length,1);assert.equal(f.posts.length,0);
+ f.pilot.historyReport();let r=f.reports.at(-1);r.onSelect(r.items.find(x=>x.reviewId==='125'));await f.tick();
+ r=f.reports.at(-1);assert.match(r.title,/выбор соответствия/);r.onSelect(r.items.find(x=>x.index===0));
+ await historyApprove(f);assert.equal(f.posts.length,1);assert.equal(f.posts[0].type,'history');assert.equal(f.hQueue.get('tmdb:movie:901').state,'confirmed');assert.equal(f.readHistory().pending.length,0);
+ await historyMenu(f,'auto');await historyApprove(f);
+ f.setHistory([hrow(123),hrow(125),hrow(126,{sourceDateMs:Date.now()+1000})]);await historyMenu(f,'scan');
+ assert.equal(f.posts.length,2);assert.equal(f.posts[1].type,'history');assert.equal(f.hQueue.get('tmdb:movie:902').state,'confirmed');assert.equal(f.readHistory().pending.length,0);
+ await historyMenu(f,'scan');assert.equal(f.posts.length,2);assert.ok(f.cloudCalls.some(x=>x[0]==='history:enqueue'&&x[1].mode==='auto'));
+});
+test('history observation without exact timestamp never auto writes after pilot; existing rows are not reimported',async()=>{
+ const f=fixture({delivery:true,history:true});await historySetup(f);
+ f.setHistory([hrow(123),hrow(125)]);await historyMenu(f,'scan');f.pilot.historyReport();let r=f.reports.at(-1);r.onSelect(r.items.find(x=>x.reviewId==='125'));await f.tick();r=f.reports.at(-1);r.onSelect(r.items.find(x=>x.index===0));await historyApprove(f);
+ await historyMenu(f,'auto');await historyApprove(f);
+ f.setHistory([hrow(123),hrow(125),hrow(126)]);await historyMenu(f,'scan');
+ assert.equal(f.posts.length,1);assert.equal(f.readHistory().pending.length,1);assert.equal(f.readHistory().pending[0].sourceId,'126');
+});
