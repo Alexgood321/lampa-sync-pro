@@ -1,0 +1,57 @@
+'use strict';
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const core=require('../adapters/universal-read-v1.cjs');
+async function runTests(core,check){
+ const ctx=()=>({scope:"test",session:"ephemeral"}), user={status:200,user:{username:"test-account",reg_date:1}}, folder={status:200,items:[{id:7,count:1,updated:5}]}, item={id:123,type:"serial",private:"ignore"}, history={counter:1,first_seen:10,last_seen:20,time:140,deleted:false,item,media:{id:99,number:4,snumber:2,duration:2000}};
+ const hist={status:200,history:[history],pagination:{total:1,current:1,perpage:50,total_items:1}};
+ const folderPage={status:200,folder:{id:7},items:[item]};
+ const transport=over=>async(path,params)=>{if(over&&Object.hasOwn(over,path)){let x=over[path];return typeof x==="function"?x(params):x;}return ({user,bookmarks:folder,"bookmarks/7":folderPage,history:hist})[path];};
+ const scan=(over,extra={})=>core.kinoPubRead({get:transport(over),context:ctx,selectedFolders:["7"],...extra});
+ const throws=async(fn,reason)=>{try{await fn();return false;}catch(e){return e.message===reason;}};
+ const hd={authenticated:true,accountVerified:true,collectionMarker:true,categoryId:"7",page:1,expectedCount:1,next:false,rawCount:1,items:[{filmId:123,filmIdVerified:true}]};
+ const cont={authenticated:true,accountVerified:true,resumeMarker:true,rawCount:1,items:[{filmId:123,filmIdVerified:true,seasonLabel:2,episodeLabel:4,watched:true}]};
+ const movie={type:"book",card_id:100,data:JSON.stringify({id:100,source:"tmdb",original_title:"Film"})};
+ const tv={type:"book",card_id:100,data:{id:100,source:"tmdb",original_name:"Show"}};
+ const dump=rows=>({version:"42",bookmarks:rows});
+ const cubGet=async path=>({"bookmarks/dump":dump([movie]),"history/list?page=1&group=card":{history:[{season:2,episode:3,watched_at:"2026-01-01"}],total:1},"history/card?card_id=tv_100":{history:[{}]},"timeline/dump":{timelines:{"a":{}}}})[path];
+ const cases=[
+ ["KinoPub valid authenticated scan",async()=>{const r=await scan();return r.memberships.length===1&&r.history.length===1&&!r.authoritativeSnapshot&&!r.productionWrite;}],
+ ["KinoPub no private fields",async()=>{const r=await scan();return !JSON.stringify(r).includes("test-account")&&!JSON.stringify(r).includes("private");}],
+ ["KinoPub provider identity not TMDB",async()=>{const r=await scan();return r.memberships[0].mediaKey===null&&r.memberships[0].sourceId==="123";}],
+ ["KinoPub history is observation, not confirmed progress",async()=>{const r=await scan();return r.history[0].observedTime===140&&r.history[0].providerEpisode===4&&!r.history[0].confirmedCheckpoint&&r.history[0].eventIdentity===null;}],
+ ["KinoPub auth rejection",()=>throws(()=>scan({user:{status:401}}),"provider_rejected")],
+ ["KinoPub folder count mismatch",()=>throws(()=>scan({"bookmarks/7":{...folderPage,items:[]}}),"folder_incomplete")],
+ ["KinoPub folder id mismatch",()=>throws(()=>scan({"bookmarks/7":{...folderPage,folder:{id:8}}}),"folder_mismatch")],
+ ["KinoPub missing history pagination",()=>throws(()=>scan({history:{status:200,history:[history]}}),"pagination_unverified")],
+ ["KinoPub incomplete page",()=>throws(()=>scan({history:{...hist,history:[]}}),"page_incomplete")],
+ ["KinoPub history field not items",()=>throws(()=>scan({history:{...hist,history:null,items:[history]}}),"pagination_unverified")],
+ ["KinoPub invalid history timestamp",()=>throws(()=>scan({history:{...hist,history:[{...history,last_seen:5}]}}),"history_identity_invalid")],
+ ["KinoPub deletion retained only as observation",async()=>{const r=await scan({history:{...hist,history:[{...history,deleted:true}]}});return r.history[0].deleted&&!r.history[0].confirmedCheckpoint;}],
+ ["KinoPub changed session",async()=>{let calls=0;return throws(()=>scan(null,{context:()=>({scope:"test",session:++calls>2?"changed":"old"})}),"scope_changed");}],
+ ["KinoPub changing history first page",async()=>{let i=0;return throws(()=>scan({history:()=>++i===1?hist:{...hist,history:[{...history,last_seen:21}]}}),"scan_changed");}],
+ ["KinoPub stable empty history",async()=>{const r=await scan({history:{status:200,history:[],pagination:{total:0,current:1,perpage:50,total_items:0}}});return r.history.length===0;}],
+ ["KinoPub page limit",()=>throws(()=>scan({history:{...hist,pagination:{total:2,current:1,perpage:1,total_items:2}}},{maxPages:1}),"scan_limit")],
+ ["HDRezka verified member normalized",()=>core.hdFavoritesPage(hd).rows[0].sourceId==="123"],
+ ["HDRezka no account evidence",()=>throws(()=>core.hdFavoritesPage({...hd,accountVerified:false}),"hd_page_unverified")],
+ ["HDRezka parser skipped card",()=>throws(()=>core.hdFavoritesPage({...hd,rawCount:2}),"hd_page_unverified")],
+ ["HDRezka URL alone insufficient",()=>throws(()=>core.hdFavoritesPage({...hd,items:[{filmId:123,filmIdVerified:false}]}),"hd_identity_unverified")],
+ ["HDRezka resume not completed",()=>{const r=core.hdContinue(cont)[0];return r.seasonLabel===2&&r.episodeLabel===4&&r.observedWatchedMarker&&!r.confirmedCheckpoint&&r.observedTime===null;}],
+ ["HDRezka resume marker required",()=>throws(()=>core.hdContinue({...cont,resumeMarker:false}),"hd_resume_unverified")],
+ ["CUB present",()=>core.targetReadback(dump([movie]),"tmdb:movie:100","book").state==="present"],
+ ["CUB absent",()=>core.targetReadback(dump([]),"tmdb:movie:100","book").state==="absent"],
+ ["CUB typed collision",()=>core.targetReadback(dump([tv]),"tmdb:movie:100","book").state==="conflict"],
+ ["CUB cross-group collision",()=>core.targetReadback(dump([{...tv,type:"history"}]),"tmdb:movie:100","book").state==="conflict"],
+ ["CUB numeric alias collision",()=>core.targetReadback(dump([{...movie,card_id:"0100"}]),"tmdb:movie:100","book").state==="conflict"],
+ ["CUB opaque embedded alias",()=>core.targetReadback(dump([{...movie,card_id:"opaque"}]),"tmdb:movie:100","book").state==="conflict"],
+ ["CUB unresolved opaque row",()=>core.targetReadback(dump([{type:"book",card_id:"opaque",data:"invalid"}]),"tmdb:movie:100","book").state==="unknown"],
+ ["CUB duplicate target",()=>core.targetReadback(dump([movie,movie]),"tmdb:movie:100","book").state==="conflict"],
+ ["CUB broken dump not absent",()=>core.targetReadback({bookmarks:[]},"tmdb:movie:100","book").state==="unknown"],
+ ["CUB probe only counts",async()=>{const r=await core.cubProbe({get:cubGet,context:ctx,cardKey:"tv_100",timeline:true});return r.bookmarks===1&&r.historyEpisodeRows===1&&r.timelineCount===1&&r.cardHistory===1&&!r.productionWrite;}],
+ ["CUB scope changes block result",async()=>{let i=0;return throws(()=>core.cubProbe({get:cubGet,context:()=>({scope:"test",session:++i>2?"changed":"old"})}),"scope_changed");}],
+ ["CUB rejects arbitrary card path",()=>throws(()=>core.cubProbe({get:cubGet,context:ctx,cardKey:"../other"}),"card_key_invalid")],
+ ["CUB unknown response not success",()=>throws(()=>core.cubProbe({get:async()=>({}),context:ctx}),"cub_dump_invalid")]
+ ];
+ for(const [name,fn] of cases)await check(name,fn);
+}
+test('read-only provider contracts',async t=>{await runTests(core,async(name,fn)=>{await t.test(name,async()=>assert.equal(await fn(),true));});});
