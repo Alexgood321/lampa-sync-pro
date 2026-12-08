@@ -33,7 +33,7 @@ select pg_temp.eq(pg_temp.us('status'),'device_unregistered');
 reset role;
 do $$begin
  if has_function_privilege('anon','public.lsp_us_v1(text,uuid,text,text,text,jsonb)','EXECUTE') then raise exception 'anon exposure';end if;
- if has_function_privilege('authenticated','lsp_universal_private.transition(text,text,text,text,text,uuid,bigint,bigint,text)','EXECUTE') then raise exception 'direct transition exposure';end if;
+ if has_function_privilege('authenticated','lsp_universal_private.transition(text,text,text,text,text,text,uuid,bigint,bigint,text)','EXECUTE') then raise exception 'direct transition exposure';end if;
  if has_table_privilege('authenticated','lsp_universal_private.delivery','UPDATE') then raise exception 'direct table exposure';end if;
  if (select count(*) from lsp_universal_private.delivery)<>2 then raise exception 'unexpected deliveries';end if;
 end$$;
