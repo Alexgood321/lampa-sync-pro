@@ -17,3 +17,5 @@ test('no startup traffic; explicit native GET only',async()=>{const m=mock();ass
 test('card probe scoped to canonical key',async()=>{const m=mock();m.buttons.lsp_usd_card();await tick();assert.ok(m.calls.some(x=>x.path==='history/card?card_id=tv_123'));});
 test('unauthorized and non-premium fail closed',async()=>{const a=mock({authorized:false});a.buttons.lsp_usd_cub();await tick();assert.equal(a.calls.length,0);const b=mock({premium:false});b.buttons.lsp_usd_timeline();await tick();assert.equal(b.calls.length,0);});
 test('app ready registration and duplicate install guard',()=>{const m=mock({ready:false});assert.equal(Object.keys(m.buttons).length,0);m.listeners.app({type:'ready'});assert.equal(Object.keys(m.buttons).length,3);vm.runInNewContext(src,m.context);assert.equal(Object.keys(m.buttons).length,3);});
+
+test('native Lampa extensions validator recognizes standalone script',()=>assert.match(src,/Lampa\./));

@@ -18,3 +18,6 @@ Live source transport bindings; stable account IDs and mapping evidence; destina
 
 ## Installable diagnostic (temporary, not in My Store)
 `diagnostics/universal-cub-diagnostics.js` is a standalone opt-in read-only Lampa plugin. Install a commit-pinned CDN URL only after CI passes. Open Settings → Universal Sync: диагностика. Run CUB and Timeline; for a known TMDB card run История конкретной карточки before and after a genuine native viewing. Compare count, including zero; a count alone cannot prove all detailed event fields. The plugin never requests on startup, never writes CUB/Sync Pro, never persists account data or tokens, and only displays counts and a safe error code. Remove after testing. No requirement to enable HDRezka PILOT. If native history already contains the viewing, exact readback still requires a targeted manual experiment.
+
+## Diagnostic v0.1.1
+Native extensions/extension.js classifies scripts by /Lampa\\./. v0.1.0 used only the local L alias, so it was classified as 500 despite valid JavaScript. v0.1.1 uses win.Lampa.SettingsApi.addComponent directly for the actual registration. Added regression against the native predicate. No change to network or data behavior.

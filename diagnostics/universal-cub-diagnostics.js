@@ -1,5 +1,5 @@
 'use strict';
-// Universal Sync CUB diagnostic v0.1.0; read-only, no persistence.
+// Universal Sync CUB diagnostic v0.1.1; read-only, no persistence.
 function createReadAdapters(){
  "use strict";
  const obj=x=>x!==null&&typeof x==="object"&&!Array.isArray(x);
@@ -239,7 +239,7 @@ function createReadAdapters(){
  function boot(){
    if(registered||!L.SettingsApi||!L.SettingsApi.addComponent||!L.SettingsApi.addParam)return;
    registered=true;
-   L.SettingsApi.addComponent({component:'lsp_universal_diag',name:'Universal Sync: диагностика'});
+   win.Lampa.SettingsApi.addComponent({component:'lsp_universal_diag',name:'Universal Sync: диагностика'});
    function button(name,title,description,fn){L.SettingsApi.addParam({component:'lsp_universal_diag',param:{name:name,type:'button'},field:{name:title,description:description},onChange:fn});}
    button('lsp_usd_cub','Проверить CUB','Закладки и подробная история; только чтение',function(){run(null,false);});
    button('lsp_usd_card','История конкретной карточки','Введите movie_123 или tv_123. Повторный запуск показывает разницу количества просмотров.',function(){
