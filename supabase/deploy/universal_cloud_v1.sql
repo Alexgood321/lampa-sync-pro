@@ -207,17 +207,17 @@ begin
    v:=p_data->>'revision';
    if v is null or v !~ '^[0-9]{1,16}$' or jsonb_typeof(p_data->'keys') is distinct from 'array' then return jsonb_build_object('status','invalid_seed');end if;
    rev:=v::bigint;
-   if jsonb_array_length(p_data->'keys')>10000 or exists(select 1 from jsonb_array_elements(p_data->'keys') j(v) where jsonb_typeof(v)<>'string' or (v#>>'{}') !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$')
+   if jsonb_array_length(p_data->'keys')>10000 or exists(select 1 from jsonb_array_elements(p_data->'keys') j(v) where jsonb_typeof(j.v)<>'string' or (j.v#>>'{}') !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$')
       then return jsonb_build_object('status','invalid_seed');end if;
    if b.seed_revision is not null and rev<b.seed_revision then return jsonb_build_object('status','stale_seed');end if;
-   insert into lsp_universal_private.seen_book(owner_id,media_key) select u,v from jsonb_array_elements_text(p_data->'keys') j(v) on conflict do nothing;
+   insert into lsp_universal_private.seen_book(owner_id,media_key) select u,j.v from jsonb_array_elements_text(p_data->'keys') j(v) on conflict do nothing;
    update lsp_universal_private.binding set seed_revision=rev where owner_id=u;
    return jsonb_build_object('status','seeded','revision',rev);
  end if;
  if b.seed_revision is null then return jsonb_build_object('status','seed_required');end if;
  if p_action='work' then
    select coalesce(jsonb_agg(to_jsonb(q)),'[]'::jsonb) into rows from (
-     select d.media_key,d.state,(select min(m.source_id) from lsp_universal_private.mapping m where m.owner_id=u and m.media_key=d.media_key) source_id
+     select d.media_key,d.state,(select min(mp.source_id) from lsp_universal_private.mapping mp where mp.owner_id=u and mp.media_key=d.media_key) source_id
      from lsp_universal_private.delivery d where d.owner_id=u and d.target_scope=tgt and d.target_group='book' and d.state in ('pending','leased','attempted','uncertain')
      order by case when d.state in ('pending','leased') then 0 else 1 end,d.created_at limit 10
    ) q;
