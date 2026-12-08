@@ -16,10 +16,10 @@ function createExecutor(readback){
    for(const k of ["poster_path","backdrop_path"]){if(typeof card[k]==="string"&&/^\/[A-Za-z0-9_.-]{1,200}$/.test(card[k]))out[k]=card[k];}
    return out;
  }
- async function deliver({queue,cub,context,binding,card,media,group="book",worker,enabled=false,capabilityVerified=false}){
+ async function deliver({queue,cub,context,binding,card,media,group="book",worker,enabled=false,capabilityVerified=false,legacyHistoryVerified=false}){
    // Isolated pilot only. Actual caller must prove binding/mapping and validate
    // the capabilities on this profile. No automatic history or reverse writer.
-   if(enabled!==true||capabilityVerified!==true||group!=="book")return {status:"disabled",posted:false};
+   if(enabled!==true||capabilityVerified!==true||(group!=="book"&&!(group==="history"&&legacyHistoryVerified===true)))return {status:"disabled",posted:false};
    if(!obj(binding)||!uuid(binding.owner)||!bounded(binding.target)||!bounded(binding.cubAccount)||!bounded(binding.cubProfile)||!uuid(worker)||
       typeof queue!=="function"||!obj(cub)||typeof cub.dump!=="function"||typeof cub.add!=="function"||typeof context!=="function")
      return {status:"invalid_binding",posted:false};

@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.33-pilot | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.34-pilot | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.33';
+  var VERSION = '0.1.34';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3386,10 +3386,10 @@ function createExecutor(readback){
    for(const k of ["poster_path","backdrop_path"]){if(typeof card[k]==="string"&&/^\/[A-Za-z0-9_.-]{1,200}$/.test(card[k]))out[k]=card[k];}
    return out;
  }
- async function deliver({queue,cub,context,binding,card,media,group="book",worker,enabled=false,capabilityVerified=false}){
+ async function deliver({queue,cub,context,binding,card,media,group="book",worker,enabled=false,capabilityVerified=false,legacyHistoryVerified=false}){
    // Isolated pilot only. Actual caller must prove binding/mapping and validate
    // the capabilities on this profile. No automatic history or reverse writer.
-   if(enabled!==true||capabilityVerified!==true||group!=="book")return {status:"disabled",posted:false};
+   if(enabled!==true||capabilityVerified!==true||(group!=="book"&&!(group==="history"&&legacyHistoryVerified===true)))return {status:"disabled",posted:false};
    if(!obj(binding)||!uuid(binding.owner)||!bounded(binding.target)||!bounded(binding.cubAccount)||!bounded(binding.cubProfile)||!uuid(worker)||
       typeof queue!=="function"||!obj(cub)||typeof cub.dump!=="function"||typeof cub.add!=="function"||typeof context!=="function")
      return {status:"invalid_binding",posted:false};
@@ -3526,14 +3526,14 @@ function createMetadataResolver(){
       try{var d=read();return !!d&&d.enabled&&d.deliveryEnabled===true&&JSON.stringify(d.binding)===JSON.stringify(binding(c));}catch(ignore){return false;}
     }
     function target(c){return 'cub:'+c.cubUser+':'+c.cubProfile;}
-    function cloud(c,action,data){
+    function cloud(c,action,data,history){
       if(!same(c))return Promise.reject(Error('scope_changed'));
       return bounded(new Promise(function(resolve,reject){
         // Guard again after refresh. Never attach credentials for a new owner
         // to an in-flight call from a previous account.
         token(function(err,jwt){
           if(err||!jwt||!same(c)){reject(Error('cloud_auth'));return;}
-          request('POST','/rest/v1/rpc/lsp_us_v1',{p_action:action,p_device:c.device,p_cub_user:c.cubUser,
+          request('POST',history===true?'/rest/v1/rpc/lsp_us_history_v1':'/rest/v1/rpc/lsp_us_v1',{p_action:action,p_device:c.device,p_cub_user:c.cubUser,
             p_cub_profile:c.cubProfile,p_source:c.sourceScope,p_data:data||{}},jwt,function(e,r){
             if(e||!r||typeof r.status!=='string'){reject(Error('cloud_rpc_failed'));return;}
             if(!same(c)){reject(Error('scope_changed'));return;}resolve(r);
@@ -3562,7 +3562,7 @@ function createMetadataResolver(){
       return deliveryContext(c)&&eligible&&eligible[id]===true&&eligibleContext&&same(eligibleContext)&&
         Date.now()-eligibleAt<15*60*1000;
     }
-    function snapshotSeed(raw){
+    function snapshotSeed(raw,group){
       var v=raw&&raw.version;
       if(typeof v==='string'&&/^\d{1,16}$/.test(v))v=Number(v);
       if(!raw||!Number.isSafeInteger(v)||v<0||!Array.isArray(raw.bookmarks)||raw.bookmarks.length>10000||
@@ -3570,7 +3570,7 @@ function createMetadataResolver(){
       var keys=Object.create(null);
       raw.bookmarks.forEach(function(r){
         if(!r||typeof r.type!=='string'||!['string','number'].includes(typeof r.card_id))throw Error('cub_dump_invalid');
-        if(r.type!=='book')return;
+        if(r.type!==(group||'book'))return;
         var card=r.data;
         if(typeof card==='string'){try{card=JSON.parse(card);}catch(ignore){card=null;}}
         if(!card||String(card.id)!==String(r.card_id)||!['tmdb','cub'].includes(card.source))return;
@@ -3589,10 +3589,11 @@ function createMetadataResolver(){
       var r=await cloud(c,'seed',snapshotSeed(raw));
       if(r.status!=='seeded')throw Error('cloud_'+r.status);
     }
-    async function resolveExternal(c,item){
-      if(!validObserved(c,item.sourceId)||!c.adapter.evidence)return null;
-      var detail=await bounded(c.adapter.evidence(item.sourceId),24000,'source_detail_timeout');
-      if(!validObserved(c,item.sourceId)||!detail||detail.sourceId!==item.sourceId)throw Error('source_member_unverified');
+    async function resolveExternal(c,item,validate,readEvidence){
+      validate=validate||function(){return validObserved(c,item.sourceId);};readEvidence=readEvidence||c.adapter.evidence;
+      if(!validate()||!readEvidence)return null;
+      var detail=await bounded(readEvidence(item.sourceId),24000,'source_detail_timeout');
+      if(!validate()||!detail||detail.sourceId!==item.sourceId)throw Error('source_member_unverified');
       var ext=detail.imdbId;
       if(!/^tt\d{7,12}$/.test(String(ext||'')))return {detail:detail,match:null};
       var found=await tmdb(c,'find/'+ext+'?external_source=imdb_id');
@@ -3604,12 +3605,13 @@ function createMetadataResolver(){
       var full=canon(exact,item.kind),actual=exact.external_ids&&exact.external_ids.imdb_id;
       var date=full&&(full.card.release_date||full.card.first_air_date);
       if(!full||full.media!==first.media||actual!==ext||!item.year||String(date).slice(0,4)!==item.year||
-          !validObserved(c,item.sourceId))return {detail:detail,match:null};
+          !validate())return {detail:detail,match:null};
       return {detail:detail,match:full,externalId:ext};
     }
     function normTitle(t){return String(t||'').toLowerCase().replace(/ё/g,'е').replace(/[\s.,:;!?«»“”"'()\[\]{}\-_–—]+/g,'');}
-    async function candidates(c,item,detail){
-      if(!validObserved(c,item.sourceId)||!['movie','tv'].includes(item.kind)||!item.year)return [];
+    async function candidates(c,item,detail,validate){
+      validate=validate||function(){return validObserved(c,item.sourceId);};
+      if(!validate()||!['movie','tv'].includes(item.kind)||!item.year)return [];
       var titles=String(item.title||'').split(/\s*\/\s*/).concat(detail&&detail.originalTitle?[detail.originalTitle]:[]);
       var unique=[],wanted=[];
       titles.forEach(function(t){var n=normTitle(t);if(n&&!wanted.includes(n)&&unique.length<3){unique.push(t);wanted.push(n);}});
@@ -3732,7 +3734,7 @@ function createMetadataResolver(){
       finally{deliveryBusy=false;}
     }
     function toggleDelivery(){
-      if(running||deliveryBusy)return note('Universal Sync: сверка уже выполняется');
+      if(running||deliveryBusy||historyBusy)return note('Universal Sync: сверка уже выполняется');
       var c=context(),d;try{d=read();}catch(ignore){return note('Universal Sync: журнал недоступен');}
       if(!c||!d||!d.enabled||!d.baseline||!c.adapter.evidence||JSON.stringify(d.binding)!==JSON.stringify(binding(c)))
         return note('Universal Sync: сначала выполни базовую сверку с HDRezka 1.7.20');
@@ -3753,6 +3755,266 @@ function createMetadataResolver(){
           finally{deliveryBusy=false;}
           if(deliveryContext(c))scan(true);
         }});
+    }
+
+
+    /* UNIVERSAL_HISTORY_BEGIN */
+function createHistoryObservation(){
+  const id=v=>typeof v==="string"&&/^[1-9]\d{0,11}$/.test(v);
+  const number=(v,min,max)=>Number.isSafeInteger(v)&&v>=min&&v<=max;
+  function row(r){
+    if(!r||!id(r.sourceId)||typeof r.rowId!=="string"||!/^videosave[a-zA-Z0-9_-]{1,80}$/.test(r.rowId)||
+       typeof r.title!=="string"||!r.title||r.title.length>200||typeof r.year!=="string"||!(r.year===""||/^(19|20)\d{2}$/.test(r.year))||
+       !["","movie","tv"].includes(r.kind)||typeof r.voice!=="string"||r.voice.length>100||typeof r.dateLabel!=="string"||r.dateLabel.length>100||
+       typeof r.watchedMarker!=="boolean"||(r.sourceDateMs!==null&&!number(r.sourceDateMs,1,Number.MAX_SAFE_INTEGER)))throw Error("history_row_invalid");
+    if((r.season===null)!==(r.episode===null)||(r.season!==null&&(r.kind!=="tv"||!number(r.season,0,999)||!number(r.episode,1,9999))))throw Error("history_episode_invalid");
+    return {rowId:r.rowId,sourceId:r.sourceId,title:r.title,year:r.year,kind:r.kind,season:r.season,episode:r.episode,voice:r.voice,dateLabel:r.dateLabel,watchedMarker:r.watchedMarker,sourceDateMs:r.sourceDateMs};
+  }
+  function validate(d){
+    if(!d||d.v!==1||!Array.isArray(d.binding)||d.binding.length!==5||typeof d.enabled!=="boolean"||
+       !number(d.revision,0,Number.MAX_SAFE_INTEGER)||!number(d.scannedAt,0,Number.MAX_SAFE_INTEGER)||
+       !Array.isArray(d.seen)||d.seen.length>20000||!Array.isArray(d.rows)||d.rows.length>3000||
+       !Array.isArray(d.pending)||d.pending.length>20000||!Array.isArray(d.changes)||d.changes.length>3000)throw Error("history_journal_invalid");
+    const seen=new Set(),pending=new Set(),rows=new Set();
+    d.seen.forEach(v=>{if(!id(v)||seen.has(v))throw Error("history_journal_invalid");seen.add(v);});
+    d.rows.forEach(v=>{const r=row(v);if(rows.has(r.rowId)||!seen.has(r.sourceId))throw Error("history_journal_invalid");rows.add(r.rowId);});
+    d.pending.forEach(v=>{const r=row(v);if(!seen.has(r.sourceId)||pending.has(r.sourceId)||!number(v.previousScanMs,1,Number.MAX_SAFE_INTEGER))throw Error("history_journal_invalid");pending.add(r.sourceId);});
+    d.changes.forEach(row);
+    return d;
+  }
+  function advance(d,snap,now){
+    validate(d);
+    if(!snap||snap.mode!=="continue_observation"||snap.fullHistory!==false||snap.authenticated!==true||
+       !Array.isArray(snap.items)||snap.items.length<1||snap.items.length>3000||!number(now,1,Number.MAX_SAFE_INTEGER)||now<d.scannedAt)throw Error("history_snapshot_rejected");
+    const current=snap.items.map(row),rowIds=new Set(),seen=new Set(d.seen),prior=new Map(d.rows.map(x=>[x.rowId,x])),pending=new Map(d.pending.map(x=>[x.sourceId,x])),changes=[],newItems=new Map();
+    for(const r of current){
+      if(rowIds.has(r.rowId))throw Error("history_duplicate_row");rowIds.add(r.rowId);
+      const old=prior.get(r.rowId);
+      if(old&&old.sourceId!==r.sourceId)throw Error("history_row_conflict");
+      if(d.revision>0&&(!old||old.season!==r.season||old.episode!==r.episode||old.watchedMarker!==r.watchedMarker||old.sourceDateMs!==r.sourceDateMs))changes.push(r);
+      if(d.revision>0&&!seen.has(r.sourceId)){
+        const v=newItems.get(r.sourceId);
+        if(!v||(r.sourceDateMs||0)>(v.sourceDateMs||0))newItems.set(r.sourceId,r);
+      }
+    }
+    // A broad change is not a license to import the old library.
+    if(newItems.size>20)throw Error("history_delta_limit");
+    for(const r of current)seen.add(r.sourceId);
+    for(const [sid,r] of newItems)pending.set(sid,{...r,previousScanMs:d.scannedAt});
+    if(seen.size>20000||pending.size>20000)throw Error("history_journal_limit");
+    return validate({...d,revision:d.revision+1,scannedAt:now,seen:[...seen].sort(),rows:current,pending:[...pending.values()],changes});
+  }
+  function canAuto(r,now){return !!r&&number(r.sourceDateMs,1,Number.MAX_SAFE_INTEGER)&&number(r.previousScanMs,1,Number.MAX_SAFE_INTEGER)&&r.sourceDateMs>r.previousScanMs&&r.sourceDateMs<=now+120000&&r.sourceDateMs>=now-2592000000;}
+  return Object.freeze({advance,validate,canAuto});
+}
+    /* UNIVERSAL_HISTORY_END */
+    var historyCore=createHistoryObservation(),HKEY='lsp_universal_history_observation_v1',historyBusy=false,historyJob=null,historyStatus='off',historyServer=null,historyEligible=null,historyCtx=null,historyAt=0,historyDetailed=null;
+    function hRead(){var raw=win.localStorage.getItem(HKEY);return raw===null?null:historyCore.validate(JSON.parse(raw));}
+    function hSave(d){historyCore.validate(d);var raw=JSON.stringify(d);if(raw.length>4000000)throw Error('history_journal_limit');win.localStorage.setItem(HKEY,raw);if(win.localStorage.getItem(HKEY)!==raw)throw Error('history_journal_write');}
+    function hContext(c){
+      if(!same(c)||!deliveryContext(c))return false;
+      try{var d=hRead();return !!d&&d.enabled&&JSON.stringify(d.binding)===JSON.stringify(binding(c));}catch(ignore){return false;}
+    }
+    function hValid(c,id){
+      return hContext(c)&&historyEligible&&historyEligible[id]===true&&historyCtx&&same(historyCtx)&&Date.now()-historyAt<15*60*1000;
+    }
+    function hCloud(c,a,d){return cloud(c,a,d,true);}
+    async function hSeed(c,raw){
+      var r=await hCloud(c,'seed',snapshotSeed(raw,'history'));if(r.status!=='seeded')throw Error('history_'+r.status);
+    }
+    async function hServer(c){
+      var r=await hCloud(c,'status');if(r.status!=='bound')throw Error('history_'+r.status);historyServer=r;return r;
+    }
+    async function hMatch(c,item,manual){
+      var validate=function(){return hValid(c,item.sourceId);};
+      if(!validate())return {match:null,detail:null};
+      var existing=await hCloud(c,'lookup',{source_id:item.sourceId});
+      if(existing.status==='mapped'){
+        var m=typeof existing.media==='string'&&existing.media.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
+        if(!m||(item.kind&&item.kind!==m[1]))return {match:null,detail:null,conflict:true};
+        var card=canon(await tmdb(c,m[1]+'/'+m[2]+'?append_to_response=external_ids'),m[1]);
+        if(!validate()||!card||card.media!==existing.media||
+          (item.year&&String(card.card.release_date||card.card.first_air_date).slice(0,4)!==item.year))return {match:null,detail:null,conflict:true};
+        return {match:card,evidence:existing.evidence,externalId:existing.external_id||null};
+      }
+      if(existing.status!=='not_found')throw Error('history_'+existing.status);
+      var r=await resolveExternal(c,item,validate,c.adapter.historyEvidence);
+      if(r&&r.match)return {match:r.match,evidence:'verified_external_id',externalId:r.externalId};
+      var detail=r&&r.detail;
+      var md=detail&&await metadataResolver.resolve(item,detail,function(path){return tmdb(c,path,{langs:'ru-RU'});},validate);
+      var match=md&&canon(md.card,md.kind);
+      if(match&&match.media===md.media&&validate())return {match:match,evidence:'matched_metadata',externalId:null};
+      return {match:null,detail:detail};
+    }
+    function hConsume(c,id){
+      if(!hContext(c))throw Error('scope_changed');
+      var d=hRead();d.pending=d.pending.filter(function(x){return x.sourceId!==id;});hSave(d);
+    }
+    async function hEnqueue(c,item,m,mode){
+      if(!hValid(c,item.sourceId)||!m.match||!cubExecutor.sanitize(m.match.card,m.match.media))throw Error('history_mapping_unverified');
+      var r=await hCloud(c,'enqueue',{source_id:item.sourceId,media:m.match.media,evidence:m.evidence,external_id:m.externalId||null,
+        mode:mode,source_date_ms:item.sourceDateMs,previous_scan_ms:item.previousScanMs,season:item.season,episode:item.episode,watched_marker:item.watchedMarker});
+      if(!['pending','leased','attempted','uncertain','confirmed','suppressed'].includes(r.status))throw Error('history_'+r.status);
+      hConsume(c,item.sourceId);return r.status;
+    }
+    async function hDrain(c){
+      var jobs=await hCloud(c,'work');
+      if(jobs.status!=='work'||!Array.isArray(jobs.items))throw Error('history_work_failed');
+      for(var n=0;n<Math.min(3,jobs.items.length);n++){
+        var j=jobs.items[n],m=j&&typeof j.media_key==='string'&&j.media_key.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
+        if(!m||!hValid(c,j.source_id))continue;
+        if(j.state==='uncertain'||j.state==='attempted'){
+          var old=await freshCub(c),r=cubReader.targetReadback(old,j.media_key,'history');
+          if(j.state==='attempted')await hCloud(c,'expire',{media:j.media_key});
+          if(r.state==='present')await hCloud(c,'reconcile',{media:j.media_key,revision:r.version,observation:'present'});
+          continue;
+        }
+        var card=canon(await tmdb(c,m[1]+'/'+m[2]+'?append_to_response=external_ids'),m[1]);
+        if(!card||card.media!==j.media_key||!hValid(c,j.source_id))continue;
+        function current(){return hValid(c,j.source_id)?{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile,sessionEpoch:'same_live_context'}:null;}
+        var result=await cubExecutor.deliver({enabled:true,capabilityVerified:true,legacyHistoryVerified:true,group:'history',media:j.media_key,card:card.card,
+          worker:c.device,binding:{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile},context:current,
+          queue:async function(a){if(!current())throw Error('scope_changed');var q=await hCloud(c,a.action,{media:a.media,fence:a.fence,revision:a.revision,observation:a.observation});
+            if(a.action==='arm'&&q.status==='attempted'&&(!q.lease_until||Date.parse(q.lease_until)-Date.now()<10000))throw Error('lease_expired');return q;},
+          cub:{dump:function(){if(!current())throw Error('scope_changed');return freshCub(c);},add:function(payload){if(!current())throw Error('scope_changed');return bounded(L.Account.Api.load('bookmarks/add',{},payload),10000,'cub_post_timeout');}}});
+        historyStatus=result.status;
+        if(result.status==='confirmed'&&same(c)&&L.Account.Bookmarks&&typeof L.Account.Bookmarks.update==='function')try{L.Account.Bookmarks.update();}catch(ignore){}
+      }
+      await hServer(c);
+    }
+    async function hDetailed(c){
+      try{
+        var raw=await bounded(L.Account.Api.load('history/list?page=1&group=card'),CUB_LIMIT,'cub_history_timeout');
+        if(!same(c))return;
+        if(typeof raw==='string')raw=JSON.parse(raw);
+        if(!raw||!Array.isArray(raw.history)||raw.history.length>1000)return;
+        historyDetailed={total:Number.isSafeInteger(Number(raw.total))?Number(raw.total):null,
+          rows:raw.history.length,episodes:raw.history.filter(function(x){return x&&((x.season!=null&&x.episode!=null)||(x.last&&x.last.season!=null&&x.last.episode!=null)||(Array.isArray(x.episodes)&&x.episodes.length));}).length};
+      }catch(ignore){historyDetailed=null;}
+    }
+    async function hCycle(c,raw,show){
+      if(historyBusy||historyJob||!hContext(c)||!c.adapter.history||!c.adapter.historyEvidence)return;
+      historyBusy=true;historyStatus='scanning';historyEligible=null;historyCtx=null;historyDetailed=null;
+      if(show)note('Universal Sync: читаем историю HDRezka');
+      try{
+        var d=hRead(),job=Promise.resolve().then(function(){return c.adapter.history();});
+        historyJob=job;
+        function release(){if(historyJob===job)historyJob=null;}
+        job.then(release,release);
+        var snap=await bounded(job,100000,'history_scan_timeout');
+        if(!hContext(c)||!snap||snap.scope!==c.sourceScope)throw Error('history_scope_changed');
+        var fresh=await freshCub(c);
+        await hSeed(c,fresh);
+        var server=await hServer(c);
+        var current=hRead();if(!hContext(c)||!current||current.revision!==d.revision)throw Error('history_journal_changed');
+        var next=historyCore.advance(d,snap,Date.now());
+        hSave(next);historyStatus=d.revision?'history_observation_ok':'history_baseline_ok';
+        historyEligible=Object.create(null);next.rows.forEach(function(r){historyEligible[r.sourceId]=true;});historyCtx=c;historyAt=Date.now();
+        await hDetailed(c);
+        if(server.auto===true&&server.pilot===true){
+          var candidates=next.pending.filter(function(x){return hValid(c,x.sourceId)&&historyCore.canAuto(x,Date.now())&&next.rows.some(function(r){return r.rowId===x.rowId&&r.sourceDateMs===x.sourceDateMs;});}).slice(0,2);
+          for(var i=0;i<candidates.length;i++){
+            try{var match=await hMatch(c,candidates[i],false);if(match.match)await hEnqueue(c,candidates[i],match,'auto');else historyStatus='history_review_required';}
+            catch(e){historyStatus=errorCode(e);}
+          }
+        }
+        await hDrain(c);
+      }catch(e){historyStatus=errorCode(e);historyEligible=null;historyCtx=null;}
+      finally{historyBusy=false;if(show&&!STOPPED)hReport();}
+    }
+    function hManual(){
+      if(running||deliveryBusy||historyBusy||sourceJob||historyJob)return note('Universal Sync: сверка уже выполняется');
+      var c=context();if(!c||!hContext(c))return note('Universal Sync: сначала включи наблюдение истории');
+      hCycle(c,null,true);
+    }
+    async function hReview(id){
+      if(running||deliveryBusy||historyBusy||!historyEligible)return note('Universal Sync: сначала выполни свежую сверку истории');
+      var c=context();if(!c||!hValid(c,id))return note('Universal Sync: карточка не подтверждена свежей сверкой');
+      var d=hRead(),item=d.pending.find(function(x){return x.sourceId===id;});if(!item)return;
+      historyBusy=true;note('Universal Sync: проверяем соответствие истории');
+      try{
+        var match=await hMatch(c,item,true),choices=[];
+        if(match.conflict)return note('Universal Sync: конфликт сохранённого соответствия');
+        if(match.match)choices=[match];
+        else{
+          var list=await candidates(c,item,match.detail,function(){return hValid(c,id);});
+          choices=list.map(function(x){return {match:x,evidence:'manual_confirmed',externalId:null};});
+        }
+        if(!choices.length)return note('Universal Sync: точное соответствие истории не найдено');
+        if(!hValid(c,id))return;
+        var rows=choices.map(function(x,i){var card=x.match.card;return {title:(card.title||card.name)+' / '+(card.original_title||card.original_name)+' · TMDB '+card.id,index:i};});
+        L.Select.show({title:'История · выбор соответствия TMDB',items:rows,onSelect:function(x){
+          if(!x||!Number.isInteger(x.index)||!choices[x.index]||!hValid(c,id)||running||deliveryBusy||historyBusy)return;
+          var selected=choices[x.index];
+          L.Select.show({title:'Добавить карточку в обычную историю CUB? Не подробный журнал.',items:[{title:'Отмена'},{title:'Подтвердить: '+item.title,approve:true}],onSelect:async function(a){
+            if(!a||!a.approve||running||deliveryBusy||historyBusy||!hValid(c,id))return;
+            historyBusy=true;
+            try{await hSeed(c,await freshCub(c));await hEnqueue(c,item,selected,'manual');await hDrain(c);}
+            catch(e){historyStatus=errorCode(e);}
+            finally{historyBusy=false;hReport();}
+          }});
+        }});
+      }catch(e){historyStatus=errorCode(e);note('Universal Sync: '+historyStatus);}
+      finally{historyBusy=false;}
+    }
+    async function hToggle(){
+      if(running||deliveryBusy||historyBusy||sourceJob||historyJob)return note('Universal Sync: сверка уже выполняется');
+      var c=context(),d;if(!c||!deliveryContext(c)||!c.adapter.history||!c.adapter.historyEvidence)return note('Universal Sync: нужны HDRezka 1.7.22 и включённая доставка избранного');
+      try{
+        d=hRead();if(d&&JSON.stringify(d.binding)!==JSON.stringify(binding(c)))throw Error('history_scope_changed');
+        if(d&&d.enabled){
+          d.enabled=false;hSave(d);historyStatus='off';await hCloud(c,'pause');return hReport();
+        }
+      }catch(e){return note('Universal Sync: '+errorCode(e));}
+      L.Select.show({title:'История HDRezka · включить наблюдение',items:[{title:'Отмена'},{title:'Включить: первая сверка без импорта',approve:true}],onSelect:async function(a){
+        if(!a||!a.approve||running||deliveryBusy||historyBusy||!deliveryContext(c))return;
+        historyBusy=true;
+        try{
+          var r=await hCloud(c,'bind');if(r.status!=='bound')throw Error('history_'+r.status);
+          var old=hRead();if(old&&JSON.stringify(old.binding)!==JSON.stringify(binding(c)))throw Error('history_scope_changed');
+          var next=old||{v:1,binding:binding(c),enabled:false,revision:0,scannedAt:0,seen:[],rows:[],pending:[],changes:[]};
+          next.enabled=true;hSave(next);historyServer=r;
+        }catch(e){historyStatus=errorCode(e);note('Universal Sync: '+historyStatus);}
+        finally{historyBusy=false;}
+        if(hContext(c))hCycle(c,null,true);
+      }});
+    }
+    function hAuto(){
+      if(running||deliveryBusy||historyBusy)return note('Universal Sync: сверка уже выполняется');
+      var c=context();if(!c||!hContext(c)||!historyServer||!historyServer.pilot)return note('Universal Sync: сначала подтверди доставку одной новой карточки истории');
+      var on=historyServer.auto===true;
+      L.Select.show({title:on?'Выключить автоматическую историю?':'Включить автоматическую обычную историю CUB?',items:[{title:'Отмена'},{title:on?'Выключить':'Включить только новые записи с подтверждённой датой и соответствием',approve:true}],onSelect:async function(a){
+        if(!a||!a.approve||running||deliveryBusy||historyBusy||!hContext(c))return;
+        historyBusy=true;
+        try{var r=await hCloud(c,on?'disable_auto':'enable_auto');if(r.status!==(on?'auto_disabled':'auto_enabled'))throw Error('history_'+r.status);await hServer(c);}
+        catch(e){historyStatus=errorCode(e);}
+        finally{historyBusy=false;hReport();}
+      }});
+    }
+    function hReport(){
+      var d=null;try{d=hRead();}catch(ignore){historyStatus='history_journal_invalid';}
+      var c=context(),bound=d&&c&&JSON.stringify(d.binding)===JSON.stringify(binding(c));
+      if(!bound)d=null;
+      var rows=[{title:d&&d.enabled?'Выключить наблюдение истории':'Включить наблюдение истории',action:'toggle'},
+        {title:'Проверить историю сейчас',action:'scan'},
+        {title:'Автоматическая обычная история: '+(historyServer&&historyServer.auto?'включена':'выключена'),action:'auto'},
+        {title:'Статус: '+historyStatus},
+        {title:'Базовая сверка: '+(d&&d.revision?'создана, без импорта':'не выполнена')},
+        {title:'Записей «Досмотреть»: '+(d?d.rows.length:0)+' (не полный журнал)'},
+        {title:'Записей с сезоном и серией: '+(d?d.rows.filter(function(x){return x.season!==null;}).length:0)},
+        {title:'Записей с меткой просмотра: '+(d?d.rows.filter(function(x){return x.watchedMarker;}).length:0)},
+        {title:'Записей с точной датой и часовым поясом: '+(d?d.rows.filter(function(x){return x.sourceDateMs!==null;}).length:0)},
+        {title:'Таймкод с сайта: не подтверждён; Supabase-прогресс не изменяется'},
+        {title:'Новых карточек для истории: '+(d?d.pending.length:0)},
+        {title:'Подробная история CUB: '+(historyDetailed?String(historyDetailed.total===null?historyDetailed.rows:historyDetailed.total)+'; только чтение':'не проверена')},
+        {title:'Тест обычной истории: '+(historyServer&&historyServer.pilot?'подтверждён':'не подтверждён')}];
+      if(historyServer&&historyServer.counts)['pending','leased','attempted','uncertain','confirmed','suppressed'].forEach(function(k){var n=historyServer.counts[k];if(Number.isSafeInteger(n))rows.push({title:'Очередь истории '+k+': '+n});});
+      if(d){
+        d.pending.slice(0,20).forEach(function(x){rows.push({title:'Добавить: '+x.title+(x.season!==null?' · S'+x.season+' E'+x.episode:'')+' · '+(x.dateLabel||'дата не подтверждена'),reviewId:x.sourceId});});
+        d.changes.slice(0,10).forEach(function(x){rows.push({title:'Изменение: '+x.title+(x.season!==null?' · S'+x.season+' E'+x.episode:'')+' · '+(x.dateLabel||'')});});
+        d.rows.filter(function(x){return x.dateLabel;}).slice(0,3).forEach(function(x){rows.push({title:'Формат даты HD: '+x.dateLabel});});
+      }
+      if(L.Select&&L.Select.show)L.Select.show({title:'Universal Sync · История просмотров',items:rows,onSelect:function(x){if(!x)return;if(x.reviewId)hReview(x.reviewId);else if(x.action==='toggle')hToggle();else if(x.action==='scan')hManual();else if(x.action==='auto')hAuto();}});
     }
 
     function report(){
@@ -3809,7 +4071,7 @@ function createMetadataResolver(){
         if(show){showWhenDone=true;note('Universal Sync: сверка уже выполняется.');report();}
         return;
       }
-      if(deliveryBusy){if(show)note('Universal Sync: доставка уже выполняется');schedule();return;}
+      if(deliveryBusy||historyBusy||historyJob){if(show)note('Universal Sync: доставка или история уже выполняется');schedule();return;}
       clearTimer();
       var d,c;
       showWhenDone=!!show;
@@ -3876,6 +4138,7 @@ function createMetadataResolver(){
           eligible=Object.create(null);Object.keys(items).forEach(function(k){eligible[k]=true;});eligibleContext=c;eligibleAt=Date.now();
         }
         if(next.deliveryEnabled)await processDelivery(c,raw);
+        if(hContext(c))await hCycle(c,raw,false);
       }catch(e){last=errorCode(e);eligible=null;eligibleContext=null;eligibleAt=0;}
       finally{
         running=false;startedAt=0;lastAt=Date.now();
@@ -3891,7 +4154,7 @@ function createMetadataResolver(){
     }
     function start(){schedule();}
     function stop(){clearTimer();showWhenDone=false;}
-    return {toggle:toggle,toggleDelivery:toggleDelivery,scan:function(){scan(true);},report:report,foreground:foreground,start:start,stop:stop};
+    return {toggle:toggle,toggleDelivery:toggleDelivery,scan:function(){scan(true);},report:report,historyReport:hReport,foreground:foreground,start:start,stop:stop};
   })();
 
   function registerSettings() {
@@ -3936,6 +4199,7 @@ function createMetadataResolver(){
     button('lsp_universal_favorites_scan','Universal Sync: проверить сейчас','Полная сверка источника и CUB; только чтение.',universalFavorites.scan);
     button('lsp_universal_favorites_status','Universal Sync: состояние','Базовая сверка, очередь; выбери новую карточку для ручного подтверждения.',universalFavorites.report);
     button('lsp_universal_favorites_delivery','Universal Sync: доставка в CUB','Включить или выключить доставку новых закладок на одном устройстве.',universalFavorites.toggleDelivery);
+    button('lsp_universal_history','Universal Sync: история просмотров','Наблюдение сайта, обычная история CUB. Подробный журнал и таймкод не записываются.',universalFavorites.historyReport);
     button('lsp_import_legacy','Импортировать историю «Продолжить»',
       'Перенести только отсутствующие в облаке записи ARST без удаления исходных данных',
       importLegacyHistory);

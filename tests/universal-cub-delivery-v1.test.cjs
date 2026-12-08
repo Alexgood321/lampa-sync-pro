@@ -21,7 +21,8 @@ async function runTests(core,check){
  const cases=[
  ["default off never touches queue",async()=>{const f=fixture();return (await f.run({enabled:false})).status==="disabled"&&f.calls.length===0;}],
  ["unverified capability",async()=>{const f=fixture();return (await f.run({capabilityVerified:false})).status==="disabled"&&f.calls.length===0;}],
- ["history never auto-written",async()=>{const f=fixture();return (await f.run({group:"history"})).status==="disabled"&&f.calls.length===0;}],
+ ["history requires separate explicit capability",async()=>{const f=fixture();return (await f.run({group:"history"})).status==="disabled"&&f.calls.length===0;}],
+ ["explicit legacy history capability uses history only",async()=>{const f=fixture({dumps:[raw(),raw([{type:"history",card_id:100,data:card}],11)]});const r=await f.run({group:"history",legacyHistoryVerified:true});return r.status==="confirmed"&&f.payloads.length===1&&f.payloads[0].type==="history";}],
  ["invalid account binding",async()=>{const f=fixture();return (await f.run({context:()=>({...binding,cubProfile:"other",sessionEpoch:"e"})})).status==="scope_changed"&&f.calls.length===0;}],
  ["card identity mismatch",async()=>{const f=fixture();return (await f.run({media:"tmdb:tv:100"})).status==="invalid_card"&&f.calls.length===0;}],
  ["successful exact order",async()=>{const f=fixture();const r=await f.run();return r.status==="confirmed"&&r.posted&&f.calls.join(",")==="claim,dump,arm,add,dump,finish";}],

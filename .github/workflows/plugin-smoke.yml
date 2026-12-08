@@ -52,6 +52,8 @@ jobs:
         run: node --test tests/universal-cub-delivery-v1.test.cjs
       - name: Universal favorites complete scan
         run: node --test tests/universal-favorites-scan-v1.test.cjs
+      - name: Universal history observation
+        run: node --test tests/universal-history-observation.test.cjs
       - name: Universal strict metadata resolver
         run: node --test tests/universal-metadata-resolver.test.cjs
       - name: Universal fixed-account runtime observation pilot
