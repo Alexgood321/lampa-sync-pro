@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.29-pilot | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.30-pilot | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.29';
+  var VERSION = '0.1.30';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3183,15 +3183,21 @@ function selectResume(snapshot,media,approval,owner,device){
     }
     function report(){
       var d=null;try{d=read();}catch(ignore){last='journal_invalid';}
+      var sourceReport=null;try{var a=win.LampaHDRezkaUniversal;if(a&&typeof a.report==='function')sourceReport=a.report();}catch(ignore){}
       var rows=[
         {title:'Режим: '+(d&&d.enabled?'автоматическое чтение (пилот)':'выключен')},
         {title:'Статус: '+last},
-        {title:'Базовая сверка: '+(d&&d.baseline?'создана':'не выполнена')},
-        {title:'Карточек HDRezka: '+(d?d.members.length:0)},
+        {title:'Базовая сверка: '+(d&&d.baseline?(d.observationOnly?'наблюдательная, без импорта':'создана'):'не выполнена')},
+        {title:'Карточек HDRezka: '+(d?(Number.isSafeInteger(d.lastObservedCount)?d.lastObservedCount:d.members.length):0)},
         {title:'Новых карточек для сопоставления: '+(d?d.pending.length:0)},
         {title:'Интервал: 10 минут, пока Lampa открыта'},
         {title:'Запись в CUB: выключена; облачная очередь не развёрнута'}
       ];
+      if(sourceReport&&typeof sourceReport.phase==='string'&&/^[a-z_]{1,30}$/.test(sourceReport.phase)){
+        rows.push({title:'Этап источника: '+sourceReport.phase});
+        var counters=[['collections','Коллекций'],['unknownCounts','Без точного счётчика'],['pages','Прочитано страниц (оба прохода)'],['checkedCards','Проверено карточек (оба прохода)'],['pathOnly','ID только из URL'],['requests','Запросов']];
+        counters.forEach(function(k){var n=sourceReport[k[0]];if(Number.isSafeInteger(n)&&n>=0)rows.push({title:k[1]+': '+n});});
+      }
       var c=context();
       if(d&&c&&JSON.stringify(d.binding)===JSON.stringify(binding(c))){
         d.pending.slice(0,30).forEach(function(x){rows.push({title:(x.title||'Без названия')+(x.year?' ('+x.year+')':'')+' · HD '+x.sourceId});});
@@ -3205,7 +3211,7 @@ function selectResume(snapshot,media,approval,owner,device){
         var d=read();
         if(d&&d.enabled){d.enabled=false;saveJournal(d);clearTimer();last='off';return note('Universal Sync: автоматическое чтение выключено');}
         var c=context();
-        if(!c)return note('Universal Sync: нужны авторизованные Sync Pro, CUB и HDRezka 1.7.17');
+        if(!c)return note('Universal Sync: нужны авторизованные Sync Pro, CUB и HDRezka 1.7.19');
         if(d&&JSON.stringify(d.binding)!==JSON.stringify(binding(c)))return note('Universal Sync: привязка изменена; исходная сверка сохранена');
         if(!L.Select||!L.Select.show)return;
         L.Select.show({title:'Universal Sync · включить на этом устройстве',items:[
@@ -3253,14 +3259,27 @@ function selectResume(snapshot,media,approval,owner,device){
            JSON.stringify(latest.binding)!==JSON.stringify(d.binding)||!same(c))throw Error('journal_changed');
         var old=Object.create(null),pending=Object.create(null);
         d.members.forEach(function(id){old[id]=true;});
+        // Provider's navigable list is only an observation. Never treat a missing
+        // row as a confirmed removal or replay observed additions as cloud writes.
+        var observation=!!(snap.evidence&&snap.evidence.mode==='observation')||d.observationOnly===true;
+        var rebaseline=observation&&d.baseline&&d.observationOnly!==true;
         if(d.baseline){
-          d.pending.forEach(function(x){if(items[x.sourceId])pending[x.sourceId]=items[x.sourceId];});
-          Object.keys(items).forEach(function(id){if(!old[id])pending[id]=items[id];});
+          d.pending.forEach(function(x){
+            if(items[x.sourceId])pending[x.sourceId]=items[x.sourceId];
+            else if(observation)pending[x.sourceId]=x;
+          });
+          if(!rebaseline)Object.keys(items).forEach(function(id){if(!old[id])pending[id]=items[id];});
         }
+        var members=Object.keys(items);
+        if(observation){
+          members.forEach(function(id){old[id]=true;});members=Object.keys(old);
+        }
+        if(members.length>20000||Object.keys(pending).length>20000)throw Error('journal_limit');
         // Baseline deliberately emits zero events, including old absent CUB cards.
         var next={v:1,binding:d.binding,enabled:true,baseline:true,revision:d.revision+1,
-          members:Object.keys(items).sort(),pending:Object.keys(pending).sort().map(function(id){return pending[id];})};
-        saveJournal(next);last=d.baseline?'scan_ok':'baseline_ok';lastAt=Date.now();
+          members:members.sort(),pending:Object.keys(pending).sort().map(function(id){return pending[id];}),
+          observationOnly:observation,lastObservedCount:Object.keys(items).length};
+        saveJournal(next);last=observation?(d.baseline&&!rebaseline?'observation_ok':'observation_baseline_ok'):(d.baseline?'scan_ok':'baseline_ok');lastAt=Date.now();
       }catch(e){last=errorCode(e);}
       finally{running=false;if(show&&!STOPPED)report();schedule();}
     }
