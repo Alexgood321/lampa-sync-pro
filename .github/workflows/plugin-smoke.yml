@@ -1,7 +1,7 @@
 name: Lampa Sync Pro · plugin smoke
 on:
   push:
-    branches: [main, feature/universal-observation-report-20261208, feature/universal-scan-feedback-20261208, feature/universal-cloud-delivery-20261208]
+    branches: [main, feature/universal-observation-report-20261208, feature/universal-scan-feedback-20261208, feature/universal-cloud-delivery-20261208, feature/universal-auto-mapping-20261208]
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'
@@ -52,6 +52,8 @@ jobs:
         run: node --test tests/universal-cub-delivery-v1.test.cjs
       - name: Universal favorites complete scan
         run: node --test tests/universal-favorites-scan-v1.test.cjs
+      - name: Universal strict metadata resolver
+        run: node --test tests/universal-metadata-resolver.test.cjs
       - name: Universal fixed-account runtime observation pilot
         run: node --test tests/universal-favorites-runtime.test.cjs
       - name: Universal sync pure planner
@@ -182,5 +184,7 @@ jobs:
 
       - name: Universal production queue isolated deployment
         run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/universal_cloud_v1.sql
+      - name: Universal metadata evidence migration
+        run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/universal_metadata_v1.sql
       - name: Universal production queue binding and access regression
         run: psql -v ON_ERROR_STOP=1 -f tests/universal_cloud_v1.sql

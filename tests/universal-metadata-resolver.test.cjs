@@ -1,0 +1,20 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const core=require('../adapters/universal-metadata-resolver.cjs');
+const item={sourceId:'123',title:'Русское название / Другое название',kind:'movie',year:'2026'};
+const detail={sourceId:'123',identityVerified:true,imdbConflict:false,imdbId:null,originalTitle:'Original Film',directors:[],runtime:null};
+const card={id:100,title:'Русское название',original_title:'Original Film',release_date:'2026-01-01',source:'tmdb'};
+function f(opts={}){
+ const calls=[];
+ const get=async path=>{calls.push(path);return path.startsWith('search/')?{page:1,total_pages:1,total_results:1,results:[card],...opts.search}:({...card,...opts.full});};
+ return {calls,run:()=>core.resolve({...item,...opts.item},{...detail,...opts.detail},get,()=>opts.valid!==false)};
+}
+test('distinct original and localized title, type and year, complete search, full card agreement',async()=>{const h=f();const r=await h.run();assert.equal(r.media,'tmdb:movie:100');assert.equal(r.method,'original_local_year');assert.equal(h.calls.length,4);});
+test('not unique original title and year',async()=>assert.equal(await f({search:{total_results:2,results:[card,{...card,id:101}]}}).run(),null));
+test('partial search is never considered unique',async()=>assert.equal(await f({search:{total_results:2}}).run(),null));
+test('wrong original title, wrong year, wrong kind, conflicting external evidence rejected',async()=>{for(const opts of [{full:{original_title:'Other'}},{full:{release_date:'2025-01-01'}},{full:{media_type:'tv'}},{detail:{imdbConflict:true}},{detail:{imdbId:'tt1234567'}},{detail:{identityVerified:false}},{detail:{originalTitle:''}},{valid:false}])assert.equal(await f(opts).run(),null);});
+test('original title alone is insufficient',async()=>assert.equal(await f({item:{title:'Original Film'}}).run(),null));
+test('original title with exact director and runtime can resolve untranslated title',async()=>{const r=await f({item:{title:'Original Film'},detail:{directors:['Person'],runtime:101},full:{runtime:100,credits:{crew:[{job:'Director',name:'Person'}]}}}).run();assert.equal(r.method,'original_director_runtime');});
+test('conflicting director or duration blocks even matching titles',async()=>{assert.equal(await f({detail:{directors:['Other']},full:{credits:{crew:[{job:'Director',name:'Person'}]}}}).run(),null);assert.equal(await f({detail:{runtime:100},full:{runtime:130}}).run(),null);});
+test('all queries must resolve same identity, including later result pages',async()=>{let calls=0;const get=async path=>{if(!path.startsWith('search/'))return card;calls++;return {page:1,total_pages:1,total_results:1,results:[{...card,id:calls===2?101:100}]};};assert.equal(await core.resolve(item,detail,get,()=>true),null);});
+test('second page exact competitor blocks auto mapping',async()=>{const get=async path=>({page:path.endsWith('page=1')?1:2,total_pages:2,total_results:2,results:[{...card,id:path.endsWith('page=1')?100:101}]});assert.equal(await core.resolve(item,detail,get,()=>true),null);});

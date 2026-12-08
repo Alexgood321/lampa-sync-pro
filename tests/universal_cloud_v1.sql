@@ -25,6 +25,8 @@ select pg_temp.eq(pg_temp.us('arm','{"media":"tmdb:movie:100","fence":1,"revisio
 select pg_temp.eq(pg_temp.us('finish','{"media":"tmdb:movie:100","fence":1,"revision":11,"observation":"present"}'),'confirmed');
 select pg_temp.eq(pg_temp.us('claim','{"media":"tmdb:movie:100"}'),'confirmed');
 select pg_temp.eq(pg_temp.us('enqueue','{"media":"tmdb:movie:100","source_id":"94181","evidence":"verified_external_id","external_id":"tt1234567"}'),'confirmed');
+select pg_temp.eq(pg_temp.us('enqueue','{"media":"tmdb:movie:102","source_id":"94182","evidence":"matched_metadata","external_id":"tt1234567"}'),'mapping_rejected');
+select pg_temp.eq(pg_temp.us('enqueue','{"media":"tmdb:movie:102","source_id":"94182","evidence":"matched_metadata"}'),'pending');
 select pg_temp.eq(pg_temp.us('pause'),'paused');
 select pg_temp.eq(pg_temp.us('claim','{"media":"tmdb:movie:100"}'),'paused');
 select pg_temp.eq(pg_temp.us('bind'),'bound');
@@ -35,6 +37,6 @@ do $$begin
  if has_function_privilege('anon','public.lsp_us_v1(text,uuid,text,text,text,jsonb)','EXECUTE') then raise exception 'anon exposure';end if;
  if has_function_privilege('authenticated','lsp_universal_private.transition(text,text,text,text,text,text,uuid,bigint,bigint,text)','EXECUTE') then raise exception 'direct transition exposure';end if;
  if has_table_privilege('authenticated','lsp_universal_private.delivery','UPDATE') then raise exception 'direct table exposure';end if;
- if (select count(*) from lsp_universal_private.delivery)<>2 then raise exception 'unexpected deliveries';end if;
+ if (select count(*) from lsp_universal_private.delivery)<>3 then raise exception 'unexpected deliveries';end if;
 end$$;
 rollback;
