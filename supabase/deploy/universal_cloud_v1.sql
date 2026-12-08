@@ -265,5 +265,5 @@ create function public.lsp_us_v1(p_action text,p_device uuid,p_cub_user text,p_c
  select lsp_universal_private.gateway(p_action,p_device,p_cub_user,p_cub_profile,p_source,p_data)
 $$;
 revoke all on function public.lsp_us_v1(text,uuid,text,text,text,jsonb) from public,anon,authenticated;
-grant execute on function public.lsp_us_v1(text,uuid,text,text,text,text,jsonb) to authenticated;
+grant execute on function public.lsp_us_v1(text,uuid,text,text,text,jsonb) to authenticated;
 commit;
