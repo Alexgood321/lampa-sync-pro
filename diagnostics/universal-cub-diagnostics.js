@@ -1,0 +1,256 @@
+'use strict';
+// Universal Sync CUB diagnostic v0.1.0; read-only, no persistence.
+function createReadAdapters(){
+ "use strict";
+ const obj=x=>x!==null&&typeof x==="object"&&!Array.isArray(x);
+ const n=(x,max=Number.MAX_SAFE_INTEGER)=>{if(typeof x==="string"&&/^(0|[1-9]\d{0,15})$/.test(x))x=Number(x);return Number.isSafeInteger(x)&&x>=0&&x<=max?x:null;};
+ const pos=x=>{const v=n(x);return v!==null&&v>0?v:null;};
+ const fail=code=>{throw Error(code);};
+ function parse(raw){
+   if(typeof raw==="string"){if(raw.length>4000000)fail("response_limit");try{raw=JSON.parse(raw.replace(/^\uFEFF/,""));}catch(_){fail("invalid_json");}}
+   if(!obj(raw)||raw.success===false||raw.secuses===false)fail("invalid_response");
+   return raw;
+ }
+ function kp(raw){const r=parse(raw);if(n(r.status)!==200)fail("provider_rejected");return r;}
+ function page(raw,list,wanted){
+   const r=kp(raw),p=r.pagination;
+   if(!Array.isArray(r[list])||!obj(p))fail("pagination_unverified");
+   const total=n(p.total,10000),current=pos(p.current),size=pos(p.perpage),count=n(p.total_items,20000);
+   if(total===null||current!==wanted||!size||size>1000||count===null||
+      (total!==Math.ceil(count/size)&&!(count===0&&total===1))||wanted>Math.max(1,total))fail("pagination_invalid");
+   const expected=count===0?0:Math.min(size,count-(wanted-1)*size);
+   if(r[list].length!==expected)fail("page_incomplete");
+   return {rows:r[list],total,current,size,count};
+ }
+ function kpItem(row){
+   if(!obj(row)||!pos(row.id)||typeof row.type!=="string"||!row.type||row.type.length>40)fail("item_invalid");
+   // Provider ID, never a TMDB ID; unsupported types remain unmapped.
+   return {sourceId:String(pos(row.id)),providerType:row.type,mediaKey:null,mappingEvidence:"pending"};
+ }
+ function kpHistory(row){
+   if(!obj(row)||!obj(row.item)||!obj(row.media)||!pos(row.media.id))fail("history_invalid");
+   const item=kpItem(row.item);
+   const counter=pos(row.counter),first=pos(row.first_seen),last=pos(row.last_seen);
+   if(typeof row.deleted!=="boolean"||!counter||!first||!last||last<first)fail("history_identity_invalid");
+   const episode=pos(row.media.number),season=n(row.media.snumber,10000);
+   const time=n(row.time,86400),duration=n(row.media.duration,86400);
+   return {...item,mediaId:String(pos(row.media.id)),counter,firstSeen:first,lastSeen:last,deleted:row.deleted,
+     providerSeason:season,providerEpisode:episode,observedTime:time,observedDuration:duration,
+     // History.time is not yet a verified playback checkpoint or completion.
+     confirmedCheckpoint:false,eventIdentity:null};
+ }
+ function folderList(raw){
+   const r=kp(raw);if(!Array.isArray(r.items)||r.items.length>500)fail("folders_invalid");
+   const seen=new Set(),out=[];
+   for(const f of r.items){if(!obj(f)||!pos(f.id)||n(f.count,20000)===null||n(f.updated)===null)fail("folder_invalid");
+     const id=String(pos(f.id));if(seen.has(id))fail("duplicate_folder");seen.add(id);out.push({id,count:n(f.count),updated:n(f.updated)});}
+   return out.sort((a,b)=>a.id.localeCompare(b.id));
+ }
+ function guard(get,context,limit){
+   if(typeof get!=="function"||typeof context!=="function")fail("transport_missing");
+   const initial=context();if(!initial||typeof initial.scope!=="string"||!initial.scope||typeof initial.session!=="string"||!initial.session)fail("not_authorized");
+   let calls=0;
+   function check(){const c=context();if(!c||c.scope!==initial.scope||c.session!==initial.session)fail("scope_changed");}
+   async function read(path,params){check();if(++calls>limit)fail("request_budget");let r;try{r=await get(path,params||{});}catch(_){fail("request_failed");}check();return r;}
+   return {read,check,calls:()=>calls};
+ }
+ async function collectPages(read,path,list,normalize,opts={}){
+   const max=opts.maxPages||20, perpage=opts.perpage||50;
+   let first=null,all=[],seen=new Set();
+   function unique(rows){return rows.map(normalize);}
+   function key(x){return list==="history"?JSON.stringify([x.sourceId,x.mediaId,x.firstSeen,x.lastSeen,x.counter]):x.sourceId;}
+   for(let i=1;i<=max;i++){
+     const p=page(await read(path,{page:i,perpage}),list,i);
+     if(!first){first=p;if(p.total>max||p.count>2000)fail("scan_limit");}
+     if(first.total!==p.total||first.count!==p.count||first.size!==p.size)fail("scan_changed");
+     for(const x of unique(p.rows)){const k=key(x);if(seen.has(k))fail("duplicate_page_row");seen.add(k);all.push(x);}
+     if(i===Math.max(1,p.total)){
+       if(all.length!==p.count)fail("scan_incomplete");
+       const again=page(await read(path,{page:1,perpage}),list,1);
+       if(again.total!==first.total||again.count!==first.count||again.size!==first.size||
+          JSON.stringify(unique(again.rows))!==JSON.stringify(unique(first.rows)))fail("scan_changed");
+       return all;
+     }
+   }
+   fail("scan_limit");
+ }
+ async function kinoPubRead({get,context,selectedFolders=[],history=true,maxPages=20}){
+   if(!Array.isArray(selectedFolders)||selectedFolders.length>10||new Set(selectedFolders).size!==selectedFolders.length||
+      selectedFolders.some(x=>typeof x!=="string"||!pos(x))||!Number.isInteger(maxPages)||maxPages<1||maxPages>20)fail("scan_options");
+   const g=guard(get,context,80);
+   const before=kp(await g.read("user")).user;
+   if(!obj(before)||typeof before.username!=="string"||!before.username.trim()||before.username.length>250)fail("account_unverified");
+   const folders=folderList(await g.read("bookmarks")),memberships=[];
+   for(const id of selectedFolders){
+     const f=folders.find(x=>x.id===id);if(!f)fail("folder_missing");
+     if(f.count>2000)fail("scan_limit");
+     const path="bookmarks/"+id,raw=kp(await g.read(path,{page:1,perpage:50}));
+     if(!obj(raw.folder)||String(pos(raw.folder.id))!==id||!Array.isArray(raw.items))fail("folder_mismatch");
+     let rows;
+     if(obj(raw.pagination)){
+       rows=await collectPages(async(p,q)=>{const r=kp(await g.read(p,q));if(!obj(r.folder)||String(pos(r.folder.id))!==id)fail("folder_mismatch");return r;},path,"items",kpItem,{maxPages});
+     }else{
+       // Documentation also describes an unpaginated folder result. Count and a
+       // second read are required; never infer completeness from a short page.
+       rows=raw.items.map(kpItem);
+       const second=kp(await g.read(path,{page:1,perpage:50}));
+       if(!obj(second.folder)||String(pos(second.folder.id))!==id||!Array.isArray(second.items)||
+          JSON.stringify(second.items.map(kpItem))!==JSON.stringify(rows))fail("scan_changed");
+     }
+     if(rows.length!==f.count||new Set(rows.map(x=>x.sourceId)).size!==rows.length)fail("folder_incomplete");
+     for(const item of rows)memberships.push({folderId:id,...item});
+   }
+   const observations=history?await collectPages(g.read,"history","history",kpHistory,{maxPages}):[];
+   if(JSON.stringify(folderList(await g.read("bookmarks")))!==JSON.stringify(folders))fail("scan_changed");
+   const after=kp(await g.read("user")).user;
+   if(!obj(after)||before.username!==after.username||before.reg_date!==after.reg_date)fail("scope_changed");
+   g.check();
+   // No username, token, raw provider body, media URL, or inferred history event.
+   return {status:"observed",accountStableDuringRead:true,folders,memberships,history:observations,requests:g.calls(),
+     authoritativeSnapshot:false,productionWrite:false};
+ }
+ function hdFavoritesPage(input){
+   // Contract for HDRezka's own DOM adapter. No HTML/network code here; the
+   // caller must prove authenticated account and raw cardinality independently.
+   if(!obj(input)||input.authenticated!==true||input.accountVerified!==true||input.collectionMarker!==true||
+      typeof input.categoryId!=="string"||!pos(input.categoryId)||!pos(input.page)||
+      n(input.expectedCount,20000)===null||typeof input.next!=="boolean"||
+      !Array.isArray(input.items)||n(input.rawCount,20000)!==input.items.length)fail("hd_page_unverified");
+   const rows=input.items.map(x=>{
+     if(!obj(x)||!pos(x.filmId)||x.filmIdVerified!==true)fail("hd_identity_unverified");
+     return {sourceId:String(pos(x.filmId)),mediaKey:null,mappingEvidence:"pending"};
+   });
+   if(new Set(rows.map(x=>x.sourceId)).size!==rows.length)fail("duplicate_page_row");
+   return {categoryId:input.categoryId,page:pos(input.page),expectedCount:n(input.expectedCount),next:input.next,rows};
+ }
+ function hdContinue(input){
+   if(!obj(input)||input.authenticated!==true||input.accountVerified!==true||input.resumeMarker!==true||
+      !Array.isArray(input.items)||n(input.rawCount,20000)!==input.items.length)fail("hd_resume_unverified");
+   return input.items.map(x=>{
+     if(!obj(x)||!pos(x.filmId)||x.filmIdVerified!==true||typeof x.watched!=="boolean")fail("hd_identity_unverified");
+     // Display labels are not provider IDs or verified TMDB episode mapping.
+     return {sourceId:String(pos(x.filmId)),seasonLabel:pos(x.seasonLabel),episodeLabel:pos(x.episodeLabel),
+       observedWatchedMarker:x.watched,observedTime:null,confirmedCheckpoint:false,eventIdentity:null};
+   });
+ }
+ function cubDump(raw){
+   const r=parse(raw);const version=n(r.version);
+   if(version===null||!Array.isArray(r.bookmarks)||r.bookmarks.length>10000)fail("cub_dump_invalid");
+   return {version,rows:r.bookmarks};
+ }
+ function targetReadback(raw,mediaKey,group){
+   const m=typeof mediaKey==="string"&&mediaKey.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
+   if(!m||!["book","wath","history","like"].includes(group))return {state:"unknown"};
+   let d;try{d=cubDump(raw);}catch(_){return {state:"unknown"};}
+   let matches=0;
+   for(const row of d.rows){
+     if(!obj(row)||typeof row.type!=="string"||!row.type||
+        !["string","number"].includes(typeof row.card_id)||!String(row.card_id).trim())return {state:"unknown"};
+     let card=row.data;
+     if(typeof card==="string"){try{card=JSON.parse(card);}catch(_){card=null;}}
+     function alias(x){if(!["string","number"].includes(typeof x)||!String(x).trim())return "";const v=Number(x);return Number.isSafeInteger(v)&&v>0?String(v):"";}
+     const id=String(row.card_id),embedded=alias(card&&card.id);
+     if(id!==m[2]&&alias(row.card_id)!==m[2]&&embedded!==m[2]){
+       if(!/^[1-9]\d{0,11}$/.test(id)&&(!obj(card)||!["string","number"].includes(typeof card.id)||!String(card.id).trim()))return {state:"unknown"};
+       continue;
+     }
+     const kind=obj(card)&&card.original_name&&!card.original_title?"tv":obj(card)&&card.original_title&&!card.original_name?"movie":"";
+     if(id!==m[2]||!obj(card)||String(card.id)!==m[2]||!["tmdb","cub"].includes(card.source)||kind!==m[1])return {state:"conflict",version:d.version};
+     if(row.type===group)matches++;
+   }
+   return {state:matches>1?"conflict":matches===1?"present":"absent",version:d.version};
+ }
+ async function cubProbe({get,context,cardKey=null,timeline=false}){
+   if(cardKey!==null&&(typeof cardKey!=="string"||!/^(movie|tv)_[1-9]\d{0,11}$/.test(cardKey)))fail("card_key_invalid");
+   const g=guard(get,context,4);
+   const d=cubDump(await g.read("bookmarks/dump",{dataType:"text"}));
+   const groups={book:0,wath:0,history:0,like:0,other:0};
+   for(const row of d.rows){if(!obj(row)||typeof row.type!=="string")fail("cub_row_invalid");groups[Object.prototype.hasOwnProperty.call(groups,row.type)?row.type:"other"]++;}
+   const h=parse(await g.read("history/list?page=1&group=card"));
+   if(!Array.isArray(h.history)||h.history.length>1000)fail("cub_history_invalid");
+   let episodeRows=0,timeRows=0;
+   for(const row of h.history){if(!obj(row))fail("cub_history_row");if(pos(row.season)&&pos(row.episode))episodeRows++;if(row.watched_at!==undefined&&row.watched_at!==null)timeRows++;}
+   let cardHistory=null,timelineCount=null;
+   if(cardKey){const r=parse(await g.read("history/card?card_id="+cardKey));if(!Array.isArray(r.history)||r.history.length>1000)fail("cub_card_history_invalid");cardHistory=r.history.length;}
+   if(timeline){const r=parse(await g.read("timeline/dump",{dataType:"text"}));if(!obj(r.timelines)||Object.keys(r.timelines).length>20000)fail("cub_timeline_invalid");timelineCount=Object.keys(r.timelines).length;}
+   g.check();
+   return {version:d.version,bookmarks:d.rows.length,groups,historyFirstPage:h.history.length,historyTotal:n(h.total),historyEpisodeRows:episodeRows,historyDateRows:timeRows,cardHistory,timelineCount,productionWrite:false};
+ }
+ return Object.freeze({kinoPubRead,hdFavoritesPage,hdContinue,targetReadback,cubProbe});
+}
+
+// Standalone diagnostic, not part of Sync Pro runtime. No automatic requests.
+(function(win){
+ 'use strict';
+ var L=win.Lampa, registered=false,busy=false,previous=null;
+ if(!L||win.__lsp_universal_cub_diag_v1)return;
+ win.__lsp_universal_cub_diag_v1=true;
+ var core=createReadAdapters();
+ function ctx(){
+   var p=L.Account&&L.Account.Permit;
+   var a=p&&p.account,u=p&&p.user,profile=a&&a.profile;
+   if(!p||!p.sync||!a||!u||!profile||!u.id||!profile.id||typeof a.token!=='string'||!a.token)return null;
+   return {scope:JSON.stringify([String(u.id),String(profile.id)]),session:a.token};
+ }
+ function notify(s){if(L.Noty&&L.Noty.show)L.Noty.show('Universal Sync: '+s);}
+ function count(v){return v===null?'не предоставлено':String(v);}
+ function display(r,change,premium){
+   var rows=[
+    'Закладки: '+r.groups.book,'Позже: '+r.groups.wath,'История (закладки): '+r.groups.history,
+    'Нравится: '+r.groups.like,'Другие группы: '+r.groups.other,
+    'Всего закладок: '+r.bookmarks,'Ревизия: '+r.version,
+    'Подробная история, всего: '+count(r.historyTotal),
+    'Записей на первой странице: '+r.historyFirstPage,
+    'Сезон и серия на первой странице: '+r.historyEpisodeRows,
+    'Дата просмотра на первой странице: '+r.historyDateRows,
+    'Premium: '+(premium?'активен':'нет / не подтверждён')];
+   if(r.cardHistory!==null)rows.push('Просмотров выбранной карточки: '+r.cardHistory);
+   if(r.timelineCount!==null)rows.push('Записей Timeline: '+r.timelineCount);
+   if(change!==null)rows.push('Изменение числа просмотров карточки: '+(change>0?'+':'')+change);
+   rows.push('Режим: только чтение; запись не проверена');
+   if(L.Select&&L.Select.show)L.Select.show({title:'Universal Sync — CUB',items:rows.map(function(title){return {title:title};}),onSelect:function(){}});
+   else notify('Закладки '+r.bookmarks+', история '+count(r.historyTotal)+', Timeline '+count(r.timelineCount));
+ }
+ function run(cardKey,timeline){
+   if(busy)return notify('Проверка уже запущена');
+   var initial=ctx();if(!initial)return notify('Включите синхронизацию CUB и войдите в аккаунт');
+   if(!L.Account.Api||typeof L.Account.Api.load!=='function')return notify('API CUB недоступен');
+   var premium=typeof L.Account.hasPremium==='function'&&Boolean(L.Account.hasPremium());
+   if(timeline&&!premium)return notify('Premium не подтверждён, Timeline не запрашиваем');
+   var stage='CUB';busy=true;
+   notify('Проверка только чтением');
+   function get(path,params){
+     // Fixed read-only paths from the verified native API. No arbitrary URL or POST.
+     if(path!=='bookmarks/dump'&&path!=='history/list?page=1&group=card'&&path!=='timeline/dump'&&
+        !/^history\/card\?card_id=(?:movie|tv)_[1-9]\d{0,11}$/.test(path))return Promise.reject(Error('route_blocked'));
+     stage=path.split('?')[0];return L.Account.Api.load(path,params||{});
+   }
+   core.cubProbe({get:get,context:ctx,cardKey:cardKey,timeline:timeline}).then(function(r){
+     var c=ctx();if(!c||c.scope!==initial.scope||c.session!==initial.session)throw Error('scope_changed');
+     var change=null;
+     if(cardKey&&previous&&previous.scope===c.scope&&previous.key===cardKey)change=r.cardHistory-previous.count;
+     if(cardKey)previous={scope:c.scope,key:cardKey,count:r.cardHistory};
+     display(r,change,premium);
+   }).catch(function(e){
+     var safe=['scope_changed','not_authorized','request_failed','cub_dump_invalid','cub_history_invalid','cub_card_history_invalid','cub_timeline_invalid','invalid_response','invalid_json','response_limit','card_key_invalid','cub_row_invalid','cub_history_row'];
+     notify(stage+': '+(safe.indexOf(e&&e.message)>=0?e.message:'проверка не пройдена'));
+   }).then(function(){busy=false;},function(){busy=false;});
+ }
+ function boot(){
+   if(registered||!L.SettingsApi||!L.SettingsApi.addComponent||!L.SettingsApi.addParam)return;
+   registered=true;
+   L.SettingsApi.addComponent({component:'lsp_universal_diag',name:'Universal Sync: диагностика'});
+   function button(name,title,description,fn){L.SettingsApi.addParam({component:'lsp_universal_diag',param:{name:name,type:'button'},field:{name:title,description:description},onChange:fn});}
+   button('lsp_usd_cub','Проверить CUB','Закладки и подробная история; только чтение',function(){run(null,false);});
+   button('lsp_usd_card','История конкретной карточки','Введите movie_123 или tv_123. Повторный запуск показывает разницу количества просмотров.',function(){
+     if(!L.Input||!L.Input.edit)return notify('Ввод недоступен');
+     L.Input.edit({value:'',title:'Ключ TMDB: movie_123 / tv_123',free:true,nosave:true},function(value){
+       var key=String(value||'').trim();if(!/^(movie|tv)_[1-9]\d{0,11}$/.test(key))return notify('Неверный ключ');
+       run(key,false);
+     });
+   });
+   button('lsp_usd_timeline','Проверить Timeline','Чтение дампа таймкодов при активном CUB Premium',function(){run(null,true);});
+ }
+ if(win.appready)boot();
+ else if(L.Listener&&L.Listener.follow)L.Listener.follow('app',function(e){if(e&&e.type==='ready')boot();});
+})(window);

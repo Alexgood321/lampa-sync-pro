@@ -15,3 +15,6 @@ Run a read-only probe inside an already authorized Lampa session. Record aggrega
 
 ## Remaining
 Live source transport bindings; stable account IDs and mapping evidence; destination ledger, transactional outbox and lease in Supabase; executor and opt-in settings; production acceptance and release. Keep existing playback and native NUM/CUB sync untouched.
+
+## Installable diagnostic (temporary, not in My Store)
+`diagnostics/universal-cub-diagnostics.js` is a standalone opt-in read-only Lampa plugin. Install a commit-pinned CDN URL only after CI passes. Open Settings → Universal Sync: диагностика. Run CUB and Timeline; for a known TMDB card run История конкретной карточки before and after a genuine native viewing. Compare count, including zero; a count alone cannot prove all detailed event fields. The plugin never requests on startup, never writes CUB/Sync Pro, never persists account data or tokens, and only displays counts and a safe error code. Remove after testing. No requirement to enable HDRezka PILOT. If native history already contains the viewing, exact readback still requires a targeted manual experiment.
