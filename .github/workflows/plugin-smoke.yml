@@ -46,6 +46,8 @@ jobs:
         run: node --test tests/universal-cub-diagnostics.test.cjs
       - name: Universal read-only provider contracts
         run: node --test tests/universal-read-v1.test.cjs
+      - name: Universal CUB delivery state machine (synthetic transport)
+        run: node --test tests/universal-cub-delivery-v1.test.cjs
       - name: Universal sync pure planner
         run: node --test tests/universal-sync-v1.test.cjs
       - name: HDRezka pilot safety core
