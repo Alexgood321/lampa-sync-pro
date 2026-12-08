@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.28-pilot | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.29-pilot | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.28';
+  var VERSION = '0.1.29';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3121,6 +3121,159 @@ function selectResume(snapshot,media,approval,owner,device){
       // Plugin metadata is optional; sync functionality must remain available.
     }
   }
+
+  // Universal Sync fixed-account observation pilot. Source polling is opt-in.
+  // CUB is authoritative; no separate plugin, playback changes or CUB writes.
+  // The cloud delivery RPC is deliberately not called until its production
+  // schema and binding have been approved/deployed. Local observations are
+  // never treated as confirmed mappings or replayed as a bulk import.
+  var universalFavorites=(function(){
+    var KEY='lsp_universal_favorites_observation_v1',running=false,timer=null,last='off',lastAt=0;
+    var INTERVAL=10*60*1000;
+    function context(){
+      var a=win.LampaHDRezkaUniversal,p=L.Account&&L.Account.Permit;
+      if(STOPPED||!state.auth||!validUUID(state.userId)||!validUUID(state.deviceId)||
+          !a||a.version!==1||typeof a.context!=='function'||typeof a.scan!=='function'||
+          !p||!p.sync||!p.user||!p.profile||!p.token||!L.Account.Api||typeof L.Account.Api.load!=='function')return null;
+      var c=a.context(),uid=String(p.user.id||''),profile=String(p.profile.id==null?'':p.profile.id);
+      if(!c||typeof c.scope!=='string'||!c.scope||c.scope.length>1024||
+          !/^[A-Za-z0-9_-]{1,80}$/.test(uid)||!/^[A-Za-z0-9_-]{1,80}$/.test(profile))return null;
+      return {owner:state.userId,device:state.deviceId,cubUser:uid,cubProfile:profile,sourceScope:c.scope,
+        session:p.token,adapter:a};
+    }
+    function binding(c){return [c.owner,c.device,c.cubUser,c.cubProfile,c.sourceScope];}
+    function same(c){
+      var n=context();
+      return !!n&&n.session===c.session&&n.adapter===c.adapter&&JSON.stringify(binding(n))===JSON.stringify(binding(c));
+    }
+    function read(){
+      var raw=win.localStorage.getItem(KEY);
+      if(raw===null)return null;
+      var d=JSON.parse(raw);
+      if(!d||d.v!==1||!Array.isArray(d.binding)||d.binding.length!==5||typeof d.enabled!=='boolean'||
+          !Array.isArray(d.members)||d.members.length>20000||!Array.isArray(d.pending)||d.pending.length>20000||
+          typeof d.baseline!=='boolean'||!Number.isSafeInteger(d.revision)||d.revision<0)throw Error('journal_invalid');
+      var seen=Object.create(null),pending=Object.create(null);
+      d.members.forEach(function(id){
+        if(typeof id!=='string'||!/^[1-9]\d{0,11}$/.test(id)||seen[id])throw Error('journal_invalid');seen[id]=true;
+      });
+      d.pending.forEach(function(x){
+        if(!x||!seen[x.sourceId]||pending[x.sourceId]||typeof x.title!=='string'||x.title.length>200||
+            typeof x.year!=='string'||typeof x.kind!=='string')throw Error('journal_invalid');
+        pending[x.sourceId]=true;
+      });
+      return d;
+    }
+    function saveJournal(d){
+      var raw=JSON.stringify(d);
+      if(raw.length>4000000)throw Error('journal_limit');
+      win.localStorage.setItem(KEY,raw);
+      if(win.localStorage.getItem(KEY)!==raw)throw Error('journal_write_failed');
+    }
+    function clearTimer(){if(timer)clearTimeout(timer);timer=null;}
+    function schedule(){
+      clearTimer();
+      if(STOPPED)return;
+      var d;try{d=read();}catch(ignore){last='journal_invalid';return;}
+      if(d&&d.enabled)timer=setTimeout(function(){timer=null;scan(false);},INTERVAL);
+    }
+    function errorCode(e){
+      var s=String(e&&e.message||'source_error');
+      return /^[a-z_]{1,60}$/.test(s)?s:'source_error';
+    }
+    function report(){
+      var d=null;try{d=read();}catch(ignore){last='journal_invalid';}
+      var rows=[
+        {title:'Режим: '+(d&&d.enabled?'автоматическое чтение (пилот)':'выключен')},
+        {title:'Статус: '+last},
+        {title:'Базовая сверка: '+(d&&d.baseline?'создана':'не выполнена')},
+        {title:'Карточек HDRezka: '+(d?d.members.length:0)},
+        {title:'Новых карточек для сопоставления: '+(d?d.pending.length:0)},
+        {title:'Интервал: 10 минут, пока Lampa открыта'},
+        {title:'Запись в CUB: выключена; облачная очередь не развёрнута'}
+      ];
+      var c=context();
+      if(d&&c&&JSON.stringify(d.binding)===JSON.stringify(binding(c))){
+        d.pending.slice(0,30).forEach(function(x){rows.push({title:(x.title||'Без названия')+(x.year?' ('+x.year+')':'')+' · HD '+x.sourceId});});
+      }
+      if(L.Select&&L.Select.show)L.Select.show({title:'Universal Sync · Избранное',items:rows,onSelect:function(){}});
+      else note('Universal Sync: '+last);
+    }
+    function toggle(){
+      if(running)return note('Universal Sync: проверка уже выполняется');
+      try{
+        var d=read();
+        if(d&&d.enabled){d.enabled=false;saveJournal(d);clearTimer();last='off';return note('Universal Sync: автоматическое чтение выключено');}
+        var c=context();
+        if(!c)return note('Universal Sync: нужны авторизованные Sync Pro, CUB и HDRezka 1.7.17');
+        if(d&&JSON.stringify(d.binding)!==JSON.stringify(binding(c)))return note('Universal Sync: привязка изменена; исходная сверка сохранена');
+        if(!L.Select||!L.Select.show)return;
+        L.Select.show({title:'Universal Sync · включить на этом устройстве',items:[
+          {title:'Отмена',enable:false},
+          {title:'Включить сверку всех коллекций HDRezka; ничего не импортировать',enable:true}
+        ],onSelect:function(x){
+          if(!x||!x.enable||!same(c)||running)return;
+          try{
+            var old=read();
+            if(old&&JSON.stringify(old.binding)!==JSON.stringify(binding(c)))throw Error('scope_changed');
+            var next=old||{v:1,binding:binding(c),enabled:false,baseline:false,revision:0,members:[],pending:[]};
+            next.enabled=true;saveJournal(next);scan(true);
+          }catch(e){last=errorCode(e);note('Universal Sync: '+last);}
+        }});
+      }catch(e){last=errorCode(e);note('Universal Sync: '+last);}
+    }
+    async function scan(show){
+      if(running||STOPPED)return;
+      clearTimer();
+      var d,c;
+      try{
+        d=read();if(!d||!d.enabled){last='off';if(show)report();return;}
+        c=context();if(!c||JSON.stringify(d.binding)!==JSON.stringify(binding(c)))throw Error('scope_changed');
+        running=true;last='scanning';
+        var snap=await c.adapter.scan();
+        if(!same(c)||!snap||snap.scope!==c.sourceScope||snap.complete!==true||snap.authenticated!==true||
+            !Array.isArray(snap.items)||snap.items.length>20000)throw Error('snapshot_rejected');
+        var items=Object.create(null);
+        snap.items.forEach(function(x){
+          if(!x||typeof x.sourceId!=='string'||!/^[1-9]\d{0,11}$/.test(x.sourceId)||items[x.sourceId]||
+            typeof x.title!=='string'||!x.title||x.title.length>200||
+            typeof x.year!=='string'||!['','movie','tv'].includes(x.kind))throw Error('snapshot_invalid');
+          items[x.sourceId]={sourceId:x.sourceId,title:x.title,year:/^(19|20)\d{2}$/.test(x.year)?x.year:'',kind:x.kind};
+        });
+        // Verify current CUB session/read connectivity; never use cached Favorite data.
+        var raw=await L.Account.Api.load('bookmarks/dump',{dataType:'text'});
+        if(!same(c))throw Error('scope_changed');
+        if(typeof raw==='string'){if(raw.length>4000000)throw Error('cub_dump_invalid');raw=JSON.parse(raw.replace(/^\uFEFF/,''));}
+        var v=raw&&raw.version;
+        if(typeof v==='string'&&/^\d{1,16}$/.test(v))v=Number(v);
+        if(!raw||raw.success===false||raw.secuses===false||!Number.isSafeInteger(v)||v<0||
+          !Array.isArray(raw.bookmarks)||raw.bookmarks.length>10000)throw Error('cub_dump_invalid');
+        var latest=read();
+        if(!latest||!latest.enabled||latest.revision!==d.revision||
+           JSON.stringify(latest.binding)!==JSON.stringify(d.binding)||!same(c))throw Error('journal_changed');
+        var old=Object.create(null),pending=Object.create(null);
+        d.members.forEach(function(id){old[id]=true;});
+        if(d.baseline){
+          d.pending.forEach(function(x){if(items[x.sourceId])pending[x.sourceId]=items[x.sourceId];});
+          Object.keys(items).forEach(function(id){if(!old[id])pending[id]=items[id];});
+        }
+        // Baseline deliberately emits zero events, including old absent CUB cards.
+        var next={v:1,binding:d.binding,enabled:true,baseline:true,revision:d.revision+1,
+          members:Object.keys(items).sort(),pending:Object.keys(pending).sort().map(function(id){return pending[id];})};
+        saveJournal(next);last=d.baseline?'scan_ok':'baseline_ok';lastAt=Date.now();
+      }catch(e){last=errorCode(e);}
+      finally{running=false;if(show&&!STOPPED)report();schedule();}
+    }
+    function foreground(){
+      if(running||STOPPED||Date.now()-lastAt<INTERVAL)return;
+      var d;try{d=read();}catch(ignore){return;}
+      if(d&&d.enabled)scan(false);
+    }
+    function start(){schedule();}
+    function stop(){clearTimer();}
+    return {toggle:toggle,scan:function(){scan(true);},report:report,foreground:foreground,start:start,stop:stop};
+  })();
+
   function registerSettings() {
     if (!L.SettingsApi || !L.SettingsApi.addComponent) return;
     L.SettingsApi.addComponent({component:'lampa_sync_pro',name:'Lampa Sync Pro',
@@ -3159,6 +3312,9 @@ function selectResume(snapshot,media,approval,owner,device){
     button('lsp_login','Войти','Email и пароль Supabase Auth',function(){login(false);});
     button('lsp_register','Зарегистрироваться','При включённой проверке email придёт письмо',function(){login(true);});
     button('lsp_sync_now','Синхронизировать сейчас','Загрузить изменения и отправить очередь',function(){sync(true);});
+    button('lsp_universal_favorites_toggle','Universal Sync: автосверка избранного','Пилот на одном устройстве. Все коллекции HDRezka, без записи в CUB.',universalFavorites.toggle);
+    button('lsp_universal_favorites_scan','Universal Sync: проверить сейчас','Полная сверка источника и CUB; только чтение.',universalFavorites.scan);
+    button('lsp_universal_favorites_status','Universal Sync: состояние','Базовая сверка и новые карточки для сопоставления.',universalFavorites.report);
     button('lsp_import_legacy','Импортировать историю «Продолжить»',
       'Перенести только отсутствующие в облаке записи ARST без удаления исходных данных',
       importLegacyHistory);
@@ -3244,6 +3400,7 @@ function selectResume(snapshot,media,approval,owner,device){
         return;
       }
       registerSettings();
+      universalFavorites.start();
       installCapture();
       win.__AlexgoodPluginRuntime = win.__AlexgoodPluginRuntime || {};
       win.__AlexgoodPluginRuntime['alexgood321/lampa-sync-pro/lampa-sync-pro.js'] = {
@@ -3272,12 +3429,14 @@ function selectResume(snapshot,media,approval,owner,device){
   function onForeground(){
     if (STOPPED || !loaded || !state.auth) return;
     if (win.document && win.document.visibilityState==='hidden') return;
+    universalFavorites.foreground();
     registerDevice();
     realtimeStart();
     if (Date.now()-lastSuccessfulSync<20000) return;
     sync(false);
   }
   function destroy() {
+    universalFavorites.stop();
     hdrezkaShadow.clear();
     cancelFastTorrentPreload();
     finishResumeLoading();

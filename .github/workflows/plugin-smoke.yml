@@ -50,6 +50,8 @@ jobs:
         run: node --test tests/universal-cub-delivery-v1.test.cjs
       - name: Universal favorites complete scan
         run: node --test tests/universal-favorites-scan-v1.test.cjs
+      - name: Universal fixed-account runtime observation pilot
+        run: node --test tests/universal-favorites-runtime.test.cjs
       - name: Universal sync pure planner
         run: node --test tests/universal-sync-v1.test.cjs
       - name: HDRezka pilot safety core
