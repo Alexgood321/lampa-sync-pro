@@ -170,3 +170,8 @@ jobs:
 
       - name: Universal queue concurrent workers (two PostgreSQL connections)
         run: bash tests/universal_queue_concurrent.sh
+
+      - name: Universal membership stage schema (disposable only)
+        run: psql -v ON_ERROR_STOP=1 -f supabase/prototypes/universal_membership_stage.sql
+      - name: Universal atomic baseline, delta and mapping regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/universal_membership_stage.sql
