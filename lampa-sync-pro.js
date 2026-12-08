@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.34-pilot | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.35-pilot | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.34';
+  var VERSION = '0.1.35';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3808,7 +3808,7 @@ function createHistoryObservation(){
   return Object.freeze({advance,validate,canAuto});
 }
     /* UNIVERSAL_HISTORY_END */
-    var historyCore=createHistoryObservation(),HKEY='lsp_universal_history_observation_v1',historyBusy=false,historyJob=null,historyStatus='off',historyServer=null,historyEligible=null,historyCtx=null,historyAt=0,historyDetailed=null;
+    var historyCore=createHistoryObservation(),HKEY='lsp_universal_history_observation_v1',historyBusy=false,historyJob=null,historyStatus='off',historyServer=null,historyEligible=null,historyCtx=null,historyAt=0,historyDetailed=null,historyDiagnostics=null;
     function hRead(){var raw=win.localStorage.getItem(HKEY);return raw===null?null:historyCore.validate(JSON.parse(raw));}
     function hSave(d){historyCore.validate(d);var raw=JSON.stringify(d);if(raw.length>4000000)throw Error('history_journal_limit');win.localStorage.setItem(HKEY,raw);if(win.localStorage.getItem(HKEY)!==raw)throw Error('history_journal_write');}
     function hContext(c){
@@ -3894,7 +3894,7 @@ function createHistoryObservation(){
     }
     async function hCycle(c,raw,show){
       if(historyBusy||historyJob||!hContext(c)||!c.adapter.history||!c.adapter.historyEvidence)return;
-      historyBusy=true;historyStatus='scanning';historyEligible=null;historyCtx=null;historyDetailed=null;
+      historyBusy=true;historyStatus='scanning';historyEligible=null;historyCtx=null;historyDetailed=null;historyDiagnostics=null;
       if(show)note('Universal Sync: читаем историю HDRezka');
       try{
         var d=hRead(),job=Promise.resolve().then(function(){return c.adapter.history();});
@@ -3903,22 +3903,27 @@ function createHistoryObservation(){
         job.then(release,release);
         var snap=await bounded(job,100000,'history_scan_timeout');
         if(!hContext(c)||!snap||snap.scope!==c.sourceScope)throw Error('history_scope_changed');
+        var diag=snap.diagnostics;
+        if(diag&&Number.isSafeInteger(diag.rawRows)&&Number.isSafeInteger(diag.acceptedRows)&&Number.isSafeInteger(diag.skippedRows)&&diag.rawRows>=0&&diag.acceptedRows===snap.items.length&&diag.skippedRows>=0&&diag.rawRows===diag.acceptedRows+diag.skippedRows){
+          var reasons={};['missing_link','invalid_url','missing_title'].forEach(function(k){var n=diag.reasons&&diag.reasons[k];if(Number.isSafeInteger(n)&&n>0)reasons[k]=n;});
+          if(Object.keys(reasons).reduce(function(n,k){return n+reasons[k];},0)===diag.skippedRows)historyDiagnostics={rawRows:diag.rawRows,acceptedRows:diag.acceptedRows,skippedRows:diag.skippedRows,reasons:reasons};
+        }
         var fresh=await freshCub(c);
         await hSeed(c,fresh);
         var server=await hServer(c);
         var current=hRead();if(!hContext(c)||!current||current.revision!==d.revision)throw Error('history_journal_changed');
         var next=historyCore.advance(d,snap,Date.now());
-        hSave(next);historyStatus=d.revision?'history_observation_ok':'history_baseline_ok';
+        hSave(next);historyStatus=historyDiagnostics&&historyDiagnostics.skippedRows?'history_observation_partial':d.revision?'history_observation_ok':'history_baseline_ok';
         historyEligible=Object.create(null);next.rows.forEach(function(r){historyEligible[r.sourceId]=true;});historyCtx=c;historyAt=Date.now();
         await hDetailed(c);
-        if(server.auto===true&&server.pilot===true){
+        if(server.auto===true&&server.pilot===true&&historyDiagnostics&&historyDiagnostics.skippedRows===0){
           var candidates=next.pending.filter(function(x){return hValid(c,x.sourceId)&&historyCore.canAuto(x,Date.now())&&next.rows.some(function(r){return r.rowId===x.rowId&&r.sourceDateMs===x.sourceDateMs;});}).slice(0,2);
           for(var i=0;i<candidates.length;i++){
             try{var match=await hMatch(c,candidates[i],false);if(match.match)await hEnqueue(c,candidates[i],match,'auto');else historyStatus='history_review_required';}
             catch(e){historyStatus=errorCode(e);}
           }
         }
-        await hDrain(c);
+        if(historyDiagnostics&&historyDiagnostics.skippedRows===0)await hDrain(c);
       }catch(e){historyStatus=errorCode(e);historyEligible=null;historyCtx=null;}
       finally{historyBusy=false;if(show&&!STOPPED)hReport();}
     }
@@ -3959,7 +3964,7 @@ function createHistoryObservation(){
     }
     async function hToggle(){
       if(running||deliveryBusy||historyBusy||sourceJob||historyJob)return note('Universal Sync: сверка уже выполняется');
-      var c=context(),d;if(!c||!deliveryContext(c)||!c.adapter.history||!c.adapter.historyEvidence)return note('Universal Sync: нужны HDRezka 1.7.22 и включённая доставка избранного');
+      var c=context(),d;if(!c||!deliveryContext(c)||!c.adapter.history||!c.adapter.historyEvidence)return note('Universal Sync: нужны HDRezka 1.7.23 и включённая доставка избранного');
       try{
         d=hRead();if(d&&JSON.stringify(d.binding)!==JSON.stringify(binding(c)))throw Error('history_scope_changed');
         if(d&&d.enabled){
@@ -4008,6 +4013,11 @@ function createHistoryObservation(){
         {title:'Новых карточек для истории: '+(d?d.pending.length:0)},
         {title:'Подробная история CUB: '+(historyDetailed?String(historyDetailed.total===null?historyDetailed.rows:historyDetailed.total)+'; только чтение':'не проверена')},
         {title:'Тест обычной истории: '+(historyServer&&historyServer.pilot?'подтверждён':'не подтверждён')}];
+      if(historyDiagnostics){rows.push({title:'HTML-строк: '+historyDiagnostics.rawRows+' · распознано: '+historyDiagnostics.acceptedRows+' · пропущено: '+historyDiagnostics.skippedRows});
+        var labels={missing_link:'Без ссылки',invalid_url:'Некорректная ссылка',missing_title:'Без названия'};
+        Object.keys(labels).forEach(function(k){if(historyDiagnostics.reasons[k])rows.push({title:labels[k]+': '+historyDiagnostics.reasons[k]});});
+        if(historyDiagnostics.skippedRows)rows.push({title:'Неполное наблюдение: автоматическая доставка приостановлена; отдельная ручная проверка доступна.'});
+      }
       if(historyServer&&historyServer.counts)['pending','leased','attempted','uncertain','confirmed','suppressed'].forEach(function(k){var n=historyServer.counts[k];if(Number.isSafeInteger(n))rows.push({title:'Очередь истории '+k+': '+n});});
       if(d){
         d.pending.slice(0,20).forEach(function(x){rows.push({title:'Добавить: '+x.title+(x.season!==null?' · S'+x.season+' E'+x.episode:'')+' · '+(x.dateLabel||'дата не подтверждена'),reviewId:x.sourceId});});

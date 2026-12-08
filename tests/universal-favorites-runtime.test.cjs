@@ -3,14 +3,14 @@ const fs=require('node:fs'),vm=require('node:vm'),test=require('node:test'),asse
 const src=fs.readFileSync(require.resolve('../lampa-sync-pro.js'),'utf8');
 const body=src.slice(src.indexOf('  var universalFavorites=(function(){'),src.indexOf('  function registerSettings() {'));
 function fixture(opts={}){
- const db=new Map(),reports=[],notes=[],timers=new Map(),calls=[],cloudCalls=[],posts=[];let queueState=null,revision=42,rows=[],hPilot=false,hAuto=false,hBound=false,hRows=[],hQueue=new Map();
+ const db=new Map(),reports=[],notes=[],timers=new Map(),calls=[],cloudCalls=[],posts=[];let queueState=null,revision=42,rows=[],hPilot=false,hAuto=false,hBound=false,hRows=[],hQueue=new Map(),hSkipped=0;
  let seq=0, items=[{sourceId:'123',title:'Film',year:'2025',kind:'movie'}],fault=false,cubFault=false,scope='source-a',observation=false,hangSource=false,hangCub=false,releaseSource=null,releaseCub=null;
  const state={auth:{},userId:'11111111-1111-1111-1111-111111111111',deviceId:'22222222-2222-2222-2222-222222222222'};
  const permit={sync:true,user:{id:5},profile:{id:1},token:'secret-test-token'};
  const adapter={version:1,context:()=>({scope}),scan:async()=>{calls.push('source');if(fault)throw Error('source_read_failed');if(hangSource)await new Promise(r=>{releaseSource=r;});return {scope,complete:true,authenticated:true,items,...(observation?{evidence:{mode:'observation',unknownCounts:0,pathOnly:0,passes:2}}:{})};}};
  if(opts.delivery)adapter.evidence=async id=>({sourceId:id,imdbId:opts.manual||opts.metadata?null:'tt1234567',originalTitle:opts.manual?'': 'Example',identityVerified:true,imdbConflict:false,directors:[],runtime:null});
  const historyCards=[{source:'tmdb',id:901,title:'History One',original_title:'Original One',release_date:'2026-01-01',external_ids:{imdb_id:'tt7654321'}},{source:'tmdb',id:902,title:'History Two',original_title:'Original Two',release_date:'2026-02-01',external_ids:{imdb_id:'tt7654322'}}];
- if(opts.history){adapter.history=async()=>({scope,authenticated:true,mode:'continue_observation',fullHistory:false,items:hRows});adapter.historyEvidence=async id=>({sourceId:id,imdbId:id==='125'?'tt7654321':'tt7654322',originalTitle:id==='125'?'Original One':'Original Two',identityVerified:true,imdbConflict:false,directors:[],runtime:null});}
+ if(opts.history){adapter.history=async()=>({scope,authenticated:true,mode:'continue_observation',fullHistory:false,items:hRows,diagnostics:{rawRows:hRows.length+hSkipped,acceptedRows:hRows.length,skippedRows:hSkipped,reasons:hSkipped?{missing_link:hSkipped}:{}}});adapter.historyEvidence=async id=>({sourceId:id,imdbId:id==='125'?'tt7654321':'tt7654322',originalTitle:id==='125'?'Original One':'Original Two',identityVerified:true,imdbConflict:false,directors:[],runtime:null});}
  const win={LampaHDRezkaUniversal:adapter,localStorage:{getItem:k=>db.has(k)?db.get(k):null,setItem:(k,v)=>db.set(k,v)}};
  const L={Account:{Permit:permit,Api:{load:async(p,opts,post)=>{calls.push(p);assert.equal(post,undefined);if(hangCub)await new Promise(r=>{releaseCub=r;});return cubFault?{}:{version:'42',bookmarks:[]};}}},Select:{show:r=>reports.push(r)}};
  const card={source:'tmdb',id:900,title:'New',original_title:'Example',release_date:'2026-01-01',external_ids:{imdb_id:'tt1234567'}};
@@ -63,7 +63,7 @@ function fixture(opts={}){
  const tick=()=>new Promise(resolve=>setImmediate(resolve));
  async function enable(){pilot.toggle();reports.at(-1).onSelect({enable:true});await tick();}
  async function scan(){pilot.scan();await tick();}
- return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,cloudCalls,posts,hQueue,setHistory:x=>hRows=x,readHistory:()=>JSON.parse(db.get('lsp_universal_history_observation_v1')||'null'),getQueue:()=>queueState,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x,hangSource:x=>hangSource=x,hangCub:x=>hangCub=x,releaseSource:()=>releaseSource&&releaseSource(),releaseCub:()=>releaseCub&&releaseCub(),tick,fire:ms=>{const e=[...timers].find(([id,v])=>v.n===ms);assert.ok(e,'timer exists '+ms);timers.delete(e[0]);e[1].f();}};
+ return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,cloudCalls,posts,hQueue,setHistory:x=>hRows=x,setHistorySkipped:x=>hSkipped=x,readHistory:()=>JSON.parse(db.get('lsp_universal_history_observation_v1')||'null'),getQueue:()=>queueState,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x,hangSource:x=>hangSource=x,hangCub:x=>hangCub=x,releaseSource:()=>releaseSource&&releaseSource(),releaseCub:()=>releaseCub&&releaseCub(),tick,fire:ms=>{const e=[...timers].find(([id,v])=>v.n===ms);assert.ok(e,'timer exists '+ms);timers.delete(e[0]);e[1].f();}};
 }
 test('existing Sync Pro registers pilot, off by default and no startup traffic',()=>{const f=fixture();f.pilot.start();assert.equal(f.calls.length,0);assert.equal(f.timers.size,0);assert.match(src,/universalFavorites\.start\(\)/);});
 test('baseline emits zero pending additions',async()=>{const f=fixture();await f.enable();assert.deepEqual(f.read().members,['123']);assert.deepEqual(f.read().pending,[]);assert.deepEqual(f.calls,['source','bookmarks/dump']);assert.ok(!JSON.stringify(f.read()).includes('secret-test-token'));});
@@ -123,3 +123,5 @@ test('history observation without exact timestamp never auto writes after pilot;
  f.setHistory([hrow(123),hrow(125),hrow(126)]);await historyMenu(f,'scan');
  assert.equal(f.posts.length,1);assert.equal(f.readHistory().pending.length,1);assert.equal(f.readHistory().pending[0].sourceId,'126');
 });
+
+test('accounted partial history keeps valid observations and exposes skipped count without automatic CUB writes',async()=>{const f=fixture({delivery:true,history:true});await historySetup(f);f.setHistorySkipped(1);f.setHistory([hrow(123),hrow(125)]);await historyMenu(f,'scan');assert.equal(f.readHistory().pending.length,1);assert.equal(f.posts.length,0);assert.ok(f.reports.at(-1).items.some(x=>x.title.includes('пропущено: 1')));assert.ok(f.reports.at(-1).items.some(x=>x.title.includes('history_observation_partial')));});
