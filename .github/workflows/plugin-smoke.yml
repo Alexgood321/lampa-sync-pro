@@ -1,7 +1,7 @@
 name: Lampa Sync Pro · plugin smoke
 on:
   push:
-    branches: [main, feature/universal-observation-report-20261208, feature/universal-scan-feedback-20261208]
+    branches: [main, feature/universal-observation-report-20261208, feature/universal-scan-feedback-20261208, feature/universal-cloud-delivery-20261208]
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'
@@ -10,6 +10,7 @@ on:
       - 'tests/*.sh'
       - 'supabase/migrations/**'
       - 'supabase/prototypes/**'
+      - 'supabase/deploy/**'
       - 'adapters/**'
       - 'diagnostics/**'
       - '.github/workflows/plugin-smoke.yml'
@@ -22,6 +23,7 @@ on:
       - 'tests/*.sh'
       - 'supabase/migrations/**'
       - 'supabase/prototypes/**'
+      - 'supabase/deploy/**'
       - 'adapters/**'
       - 'diagnostics/**'
       - '.github/workflows/plugin-smoke.yml'
@@ -177,3 +179,8 @@ jobs:
         run: psql -v ON_ERROR_STOP=1 -f supabase/prototypes/universal_membership_stage.sql
       - name: Universal atomic baseline, delta and mapping regression
         run: psql -v ON_ERROR_STOP=1 -f tests/universal_membership_stage.sql
+
+      - name: Universal production queue isolated deployment
+        run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/universal_cloud_v1.sql
+      - name: Universal production queue binding and access regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/universal_cloud_v1.sql
