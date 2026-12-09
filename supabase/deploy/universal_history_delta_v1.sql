@@ -231,6 +231,17 @@ begin
  end if;
  if not exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m) then return jsonb_build_object('status','mapping_required');end if;
  if p_action in ('claim','arm') and not h.auto_enabled and not exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m and intent_mode='manual') then return jsonb_build_object('status','auto_disabled');end if;
+ if p_action in ('claim','arm') and exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m and intent_mode='auto_delta')
+   and not exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m and intent_mode='manual') then
+   if not exists(
+     select 1 from lsp_universal_private.history_intent i
+     join lsp_universal_private.history_scan_state st on st.owner_id=i.owner_id and st.safe
+     join lsp_universal_private.history_observed_source os on os.owner_id=i.owner_id and os.source_id=i.source_id and os.last_scan=st.scan_no
+     where i.owner_id=u and i.media_key=m and i.intent_mode='auto_delta'
+       and os.eligible_to_ms>=floor(extract(epoch from clock_timestamp())*1000)::bigint-172800000
+       and exists(select 1 from lsp_universal_private.history_observed_row ro where ro.owner_id=u and ro.source_id=i.source_id and ro.last_scan=st.scan_no and not ro.quarantined)
+   ) then return jsonb_build_object('status','delta_unverified');end if;
+ end if;
  if p_action='claim' and exists(select 1 from lsp_universal_private.seen_history where owner_id=u and media_key=m) then
    update lsp_universal_private.delivery set state='suppressed',updated_at=clock_timestamp() where owner_id=u and target_scope=tgt and target_group='history' and media_key=m and state='pending';
  end if;

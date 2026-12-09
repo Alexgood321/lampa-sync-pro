@@ -3958,7 +3958,7 @@ function createHistoryObservation(){
         await hDetailed(c);
         var safe=historyProof?historyProof.safe:!!(historyDiagnostics&&historyDiagnostics.skippedRows===0);
         if(server.auto===true&&server.pilot===true&&safe){
-          var candidates=next.pending.filter(function(x){return hValid(c,x.sourceId)&&(historyProof?historyProof.eligible.indexOf(x.sourceId)>=0:historyCore.canAuto(x,Date.now()))&&next.rows.some(function(r){return r.sourceId===x.sourceId;});}).slice(0,2);
+          var candidates=next.pending.filter(function(x){return hValid(c,x.sourceId)&&(historyProof?historyProof.eligible.indexOf(x.sourceId)>=0:historyCore.canAuto(x,Date.now()))&&next.rows.some(function(r){return historyProof?r.sourceId===x.sourceId:r.rowId===x.rowId&&r.sourceDateMs===x.sourceDateMs;});}).slice(0,2);
           if(historyProof)candidates=candidates.map(function(x){var r=next.rows.find(function(y){return y.sourceId===x.sourceId&&y.rowId===x.rowId;})||next.rows.find(function(y){return y.sourceId===x.sourceId;});return Object.assign({},r,{previousScanMs:x.previousScanMs});});
           for(var i=0;i<candidates.length;i++){
             try{var match=await hMatch(c,candidates[i],false);if(match.match)await hEnqueue(c,candidates[i],match,historyProof?'auto_delta':'auto');else historyStatus='history_review_required';}

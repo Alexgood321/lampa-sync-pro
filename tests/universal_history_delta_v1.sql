@@ -34,6 +34,7 @@ do $$declare r jsonb;begin
  if r->'eligible'<>'[]'::jsonb then raise exception 'unsafe recovery %',r;end if;
 end$$;
 select pg_temp.eq(pg_temp.hist('enqueue','{"media":"tmdb:tv:104","source_id":"14","evidence":"matched_metadata","mode":"auto_delta","watched_marker":false}'),'delta_unverified');
+select pg_temp.eq(pg_temp.hist('claim','{"media":"tmdb:tv:103"}'),'delta_unverified');
 reset role;
 do $$begin
  if has_function_privilege('authenticated','lsp_universal_private.history_snapshot(uuid,jsonb)','EXECUTE') then raise exception 'helper exposure';end if;
