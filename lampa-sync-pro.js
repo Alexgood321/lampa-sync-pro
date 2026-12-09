@@ -4016,6 +4016,18 @@ function createHistoryObservation(){
       return hContext(c)&&historyEligible&&historyEligible[id]===true&&historyCtx&&same(historyCtx)&&Date.now()>=historyAt&&Date.now()-historyAt<15*60*1000;
     }
     function hCloud(c,a,d){return cloud(c,a,d,true);}
+    // The existing owner/device/CUB-profile fence also guards this read-only
+    // lookup. A mapping lookup never enqueues CUB work or modifies the ledger.
+    async function verifyHDRezkaCard(media,sourceId){
+      if(!/^tmdb:(movie|tv):[1-9]\d{0,11}$/.test(media||'')||! /^[1-9]\d{0,11}$/.test(String(sourceId||'')))return false;
+      var c=context();
+      if(!c||!hContext(c))return false;
+      try{
+        var r=await hCloud(c,'lookup',{source_id:String(sourceId)});
+        return hContext(c)&&r.status==='mapped'&&r.media===media&&
+          ['verified_external_id','matched_metadata','manual_confirmed'].includes(r.evidence);
+      }catch(ignore){return false;}
+    }
     async function hTelemetry(c,phase,code){
       if(!hContext(c))return;
       try{await hCloud(c,'cycle',{phase:phase,code:code});}catch(ignore){}
@@ -4500,7 +4512,7 @@ function createHistoryObservation(){
     }
     function start(){historyStopped=false;schedule();}
     function stop(){historyStopped=true;hCancel();clearTimer();showWhenDone=false;}
-    return {toggle:toggle,toggleDelivery:toggleDelivery,scan:function(){scan(true);},report:report,historyReport:hReport,foreground:foreground,start:start,stop:stop};
+    return {toggle:toggle,toggleDelivery:toggleDelivery,scan:function(){scan(true);},report:report,historyReport:hReport,foreground:foreground,start:start,stop:stop,verifyHDRezkaCard:verifyHDRezkaCard};
   })();
 
   function registerSettings() {
@@ -4706,7 +4718,7 @@ function createHistoryObservation(){
   win.LampaSyncPro={status:status,sync:function(){sync(true);},destroy:destroy,
     getResume:function(card){var key=typeof card==='string'?card:mediaKey(card),rec=findCachedResume(key);
       return rec&&rec.source_kind==='hdrezka'?hdrezkaShadow.resumeRecord(key,rec):rec;},
-    episodeViewVersion:1,getEpisodeView:getEpisodeView,getEpisodeState:getEpisodeState,markEpisode:markEpisode,onChange:onStateChange,
+    episodeViewVersion:1,getEpisodeView:getEpisodeView,verifyHDRezkaCard:universalFavorites.verifyHDRezkaCard,getEpisodeState:getEpisodeState,markEpisode:markEpisode,onChange:onStateChange,
     importLegacy:importLegacyHistory,hdrezkaShadow:hdrezkaShadow.api};
   if (win.appready) boot();
   else subscribe(L.Listener,'app',function(e){if(e && e.type==='ready')boot();});
