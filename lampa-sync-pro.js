@@ -4745,7 +4745,7 @@ function createKinoImportPlan(){
     function kpEnabled(){try{return win.localStorage.getItem(kpEnabledKey)==='1';}catch(ignore){return false;}}
     function kpEnable(on){if(!on)kpWaiting=false;try{if(on)win.localStorage.setItem(kpEnabledKey,'1');else win.localStorage.removeItem(kpEnabledKey);}catch(ignore){}}
     function kpCancel(){if(kpTimer!==null)clearTimeout(kpTimer);kpTimer=null;}
-    var kpDiscoverPending=false;
+    var kpDiscoverPending=false,kpDiscoveryChecked=false;
     function kpSchedule(delay,discover){kpCancel();if(discover)kpDiscoverPending=true;if(!STOPPED&&!historyStopped&&(kpEnabled()||kpDiscoverPending))kpTimer=setTimeout(function(){kpTimer=null;kpRun();},delay||45000);}
     function kpContext(){
       var a=win.LampaKinoPubImport,p=L.Account&&L.Account.Permit;
@@ -4864,7 +4864,7 @@ function createKinoImportPlan(){
           if(r.status==='import_status'&&r.phase==='running'&&(kpOutstanding(r)||kpReviewCount(r)&&Number(r.repair_revision||0)<5))kpEnable(true);
           else if(r.status==='import_none'||r.status==='import_status'){kpEnable(false);}
           else {kpLast=r.status;return;}
-          kpDiscoverPending=false;
+          kpDiscoverPending=false;kpDiscoveryChecked=true;
           if(!kpEnabled()){kpLast=kpReviewCount(r)?'completed_with_exceptions':'completed';return;}
         }
         r=await kpRpc(c,'work',{repair_revision:5});
@@ -4951,7 +4951,7 @@ function createKinoImportPlan(){
         if(!x||!x.action)return;if(x.action==='prepare')return kpPrepare();
         if(x.action==='refresh')return kpReport();
         try{if(!kpSame(c))throw Error('scope_changed');
-          if(x.action==='pause'){kpDiscoverPending=false;kpEnable(false);kpCancel();}
+          if(x.action==='pause'){kpDiscoverPending=false;kpDiscoveryChecked=true;kpEnable(false);kpCancel();}
           if(x.action==='retry_upgrade'){kpSchedule(1000,true);return;}
           var next=await kpRpc(c,x.action);if(x.action==='resume'&&next.status==='import_status'){kpEnable(true);kpSchedule(1000);}kpShow(c,next);
         }catch(e){note('KinoPub: '+errorCode(e));}
@@ -4965,14 +4965,15 @@ function createKinoImportPlan(){
     /* KINOPUB_IMPORT_END */
     function foreground(){
       if(STOPPED)return;
-      if((kpEnabled()||kpDiscoverPending)&&kpTimer===null&&!kpBusy)kpSchedule(1000);
+      if(!kpDiscoveryChecked&&!kpDiscoverPending&&win.LampaKinoPubImport&&!kpBusy&&!kpScanning)kpSchedule(1000,true);
+      else if((kpEnabled()||kpDiscoverPending)&&kpTimer===null&&!kpBusy)kpSchedule(1000);
       hForeground();
       if(running||historyBusy||historyJob||Date.now()-lastAt<INTERVAL)return;
       var d;try{d=read();}catch(ignore){return;}
       if(d&&d.enabled)scan(false);
     }
-    function start(){historyStopped=false;schedule();if(win.LampaKinoPubImport)kpSchedule(15000,true);else if(kpEnabled())kpSchedule(15000);}
-    function stop(){historyStopped=true;kpDiscoverPending=false;hCancel();clearTimer();kpCancel();showWhenDone=false;}
+    function start(){historyStopped=false;schedule();if(win.LampaKinoPubImport||kpEnabled())kpSchedule(15000,true);}
+    function stop(){historyStopped=true;kpDiscoverPending=false;kpDiscoveryChecked=false;hCancel();clearTimer();kpCancel();showWhenDone=false;}
     return {toggle:toggle,toggleDelivery:toggleDelivery,scan:function(){scan(true);},report:report,historyReport:hReport,kpReport:kpReport,foreground:foreground,start:start,stop:stop,verifyHDRezkaCard:verifyHDRezkaCard};
   })();
 
