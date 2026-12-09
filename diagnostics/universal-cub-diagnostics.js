@@ -12,15 +12,23 @@ function createReadAdapters(){
    return raw;
  }
  function kp(raw){const r=parse(raw);if(n(r.status)!==200)fail("provider_rejected");return r;}
- function page(raw,list,wanted){
+ function page(raw,list,wanted,knownCount=null){
    const r=kp(raw),p=r.pagination;
    if(!Array.isArray(r[list])||!obj(p))fail("pagination_unverified");
-   const total=n(p.total,10000),current=pos(p.current),size=pos(p.perpage),count=n(p.total_items,20000);
-   if(total===null||current!==wanted||!size||size>1000||count===null||
-      (total!==Math.ceil(count/size)&&!(count===0&&total===1))||wanted>Math.max(1,total))fail("pagination_invalid");
+   const reported=n(p.total,20000),current=pos(p.current),size=pos(p.perpage);
+   // Folder lists have an independently declared cardinality. Some versions
+   // of the bookmark endpoint omit total_items. Do not invent a history count.
+   const supplied=p.total_items!==undefined&&p.total_items!==null;
+   const count=supplied?n(p.total_items,20000):knownCount;
+   if(reported===null||current!==wanted||!size||size>1000||count===null||
+      (knownCount!==null&&count!==knownCount))fail("pagination_invalid");
+   const total=Math.ceil(count/size);
+   // Accept total as page count or item count only when independently
+   // corroborated by the count and exact per-page cardinality.
+   if((reported!==total&&reported!==count&&!(count===0&&reported===1))||wanted>Math.max(1,total))fail("pagination_invalid");
    const expected=count===0?0:Math.min(size,count-(wanted-1)*size);
    if(r[list].length!==expected)fail("page_incomplete");
-   return {rows:r[list],total,current,size,count};
+   return {rows:r[list],total,current,size,count,reported};
  }
  function kpItem(row){
    if(!obj(row)||!pos(row.id)||typeof row.type!=="string"||!row.type||row.type.length>40)fail("item_invalid");
@@ -60,14 +68,14 @@ function createReadAdapters(){
    function unique(rows){return rows.map(normalize);}
    function key(x){return list==="history"?JSON.stringify([x.sourceId,x.mediaId,x.firstSeen,x.lastSeen,x.counter]):x.sourceId;}
    for(let i=1;i<=max;i++){
-     const p=page(await read(path,{page:i,perpage}),list,i);
+     const p=page(await read(path,{page:i,perpage}),list,i,opts.knownCount==null?null:opts.knownCount);
      if(!first){first=p;if(p.total>max||p.count>2000)fail("scan_limit");}
-     if(first.total!==p.total||first.count!==p.count||first.size!==p.size)fail("scan_changed");
+     if(first.total!==p.total||first.count!==p.count||first.size!==p.size||first.reported!==p.reported)fail("scan_changed");
      for(const x of unique(p.rows)){const k=key(x);if(seen.has(k))fail("duplicate_page_row");seen.add(k);all.push(x);}
      if(i===Math.max(1,p.total)){
        if(all.length!==p.count)fail("scan_incomplete");
-       const again=page(await read(path,{page:1,perpage}),list,1);
-       if(again.total!==first.total||again.count!==first.count||again.size!==first.size||
+       const again=page(await read(path,{page:1,perpage}),list,1,opts.knownCount==null?null:opts.knownCount);
+       if(again.total!==first.total||again.count!==first.count||again.size!==first.size||again.reported!==first.reported||
           JSON.stringify(unique(again.rows))!==JSON.stringify(unique(first.rows)))fail("scan_changed");
        return all;
      }
@@ -87,8 +95,8 @@ function createReadAdapters(){
      const path="bookmarks/"+id,raw=kp(await g.read(path,{page:1,perpage:50}));
      if(!obj(raw.folder)||String(pos(raw.folder.id))!==id||!Array.isArray(raw.items))fail("folder_mismatch");
      let rows;
-     if(obj(raw.pagination)){
-       rows=await collectPages(async(p,q)=>{const r=kp(await g.read(p,q));if(!obj(r.folder)||String(pos(r.folder.id))!==id)fail("folder_mismatch");return r;},path,"items",kpItem,{maxPages});
+     if(obj(raw.pagination)&&raw.items.length!==f.count){
+       rows=await collectPages(async(p,q)=>{const r=kp(await g.read(p,q));if(!obj(r.folder)||String(pos(r.folder.id))!==id)fail("folder_mismatch");return r;},path,"items",kpItem,{maxPages,knownCount:f.count});
      }else{
        // Documentation also describes an unpaginated folder result. Count and a
        // second read are required; never infer completeness from a short page.
