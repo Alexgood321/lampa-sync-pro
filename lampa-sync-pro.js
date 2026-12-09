@@ -1881,14 +1881,27 @@ function createEpisodeViewV1(){
   var episodeViewCore=createEpisodeViewV1();
   // Metadata verification is read-only and fenced to the current Sync account.
   // Provider IDs are never silently interpreted as TMDB IDs.
-  function episodeTmdb(path){
+  function episodeTmdb(path,diagnostic){
     var owner=state.userId,device=state.deviceId,api=L.Api&&L.Api.sources&&L.Api.sources.tmdb;
-    return new Promise(function(resolve){
-      if(STOPPED||!loaded||!state.auth||!owner||!device||!api||typeof api.get!=='function')return resolve(null);
-      var settled=false,t=setTimeout(function(){finish(null);},12000);
-      function finish(r){if(settled)return;settled=true;clearTimeout(t);
-        resolve(!STOPPED&&state.auth&&state.userId===owner&&state.deviceId===device&&r&&typeof r==='object'?r:null);}
-      try{api.get(path,{},finish,function(){finish(null);});}catch(ignore){finish(null);}
+    return new Promise(function(resolve,reject){
+      function fail(code){if(diagnostic===true)reject(Error(code));else resolve(null);}
+      if(STOPPED||!loaded||!state.auth||!owner||!device)return fail('scope_changed');
+      if(!api||typeof api.get!=='function')return fail('tmdb_unavailable');
+      var settled=false,t=setTimeout(function(){finish(null,'tmdb_timeout');},12000);
+      function classify(r){
+        var v=Number(r&&r.status),code=Number(r&&r.status_code);
+        if(v===429||code===25)return 'tmdb_rate_limited';
+        if(v===401||v===403||code===7||code===10||code===14||code===17)return 'tmdb_auth_rejected';
+        if(v===0&&r&&typeof r.status!=='undefined')return 'tmdb_network_unavailable';
+        if(v>=400||r&&r.success===false)return 'tmdb_http_error';
+        return 'tmdb_failed';
+      }
+      function finish(r,reason){if(settled)return;settled=true;clearTimeout(t);
+        if(STOPPED||!state.auth||state.userId!==owner||state.deviceId!==device)return fail('scope_changed');
+        if(!r||typeof r!=='object'||Array.isArray(r)||r.success===false||Number(r.status)>=400)return fail(reason||classify(r));
+        resolve(r);
+      }
+      try{api.get(path,{},function(r){finish(r);},function(e){finish(null,classify(e));});}catch(ignore){finish(null,'tmdb_failed');}
     });
   }
   async function verifyKinoPubCard(media,imdb){
@@ -4718,7 +4731,7 @@ function createKinoImportPlan(){
       if(!kpSame(c))throw Error('scope_changed');return r;
     }
     async function kpTMDB(c,path){
-      var r=await episodeTmdb(path);if(!kpSame(c))throw Error('scope_changed');if(!r)throw Error('tmdb_failed');return r;
+      var r=await episodeTmdb(path,true);if(!kpSame(c))throw Error('scope_changed');if(!r)throw Error('tmdb_failed');return r;
     }
     function kpItemData(j,extra){return Object.assign({source_id:j.source_id,group:j.target_group,media:j.media_key},extra||{});}
     async function kpFeedback(c,j,code){
@@ -4755,7 +4768,8 @@ function createKinoImportPlan(){
       function current(){return kpEnabled()&&kpSame(c)?{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile,sessionEpoch:c.sourceSession}:null;}
       var result=await cubExecutor.deliver({enabled:true,capabilityVerified:true,legacyHistoryVerified:true,group:j.target_group,media:j.media_key,card:card,worker:c.device,legacyBookVerified:true,
         binding:{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile},context:current,
-        queue:function(a){if(!current())throw Error('scope_changed');return kpRpc(c,a.action,kpItemData(j,{fence:a.fence,revision:a.revision,observation:a.observation}));},
+        queue:async function(a){if(!current())throw Error('scope_changed');var q=await kpRpc(c,a.action,kpItemData(j,{fence:a.fence,revision:a.revision,observation:a.observation}));
+          if(a.action==='arm'&&q.status==='attempted'&&(!q.lease_until||Date.parse(q.lease_until)-Date.now()<10000))throw Error('lease_expired');return q;},
         cub:{dump:function(){if(!current())throw Error('scope_changed');return kpDump(c);},
           add:function(payload){if(!current())throw Error('scope_changed');return bounded(L.Account.Api.load('bookmarks/add',{},payload),10000,'cub_post_timeout');}}});
       kpLast=result.status;

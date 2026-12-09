@@ -43,7 +43,7 @@ function fixture(){
    const k=d.group+':'+Number(d.media.split(':')[2]);
    if(a==='present'){assert.ok(cub.some(x=>x.type===d.group&&x.card_id===Number(d.media.split(':')[2])));j.state='present';return out('present');}
    if(a==='claim'){assert.ok(!queue.has(k));queue.set(k,'leased');return out('leased',{fence:1});}
-   if(a==='arm'){assert.equal(queue.get(k),'leased');assert.equal(d.observation,'absent');queue.set(k,'attempted');return out('attempted',{fence:1});}
+   if(a==='arm'){assert.equal(queue.get(k),'leased');assert.equal(d.observation,'absent');queue.set(k,'attempted');return out('attempted',{fence:1,lease_until:new Date(Date.now()+60000).toISOString()});}
    if(a==='finish'){assert.equal(queue.get(k),'attempted');assert.equal(d.observation,'present');queue.set(k,'confirmed');j.state='confirmed';return out('confirmed',{fence:1});}
    throw Error('unexpected action '+a);
  }
