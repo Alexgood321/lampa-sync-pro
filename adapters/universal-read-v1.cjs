@@ -138,14 +138,27 @@ function createReadAdapters(){
    if(version===null||!Array.isArray(r.bookmarks)||r.bookmarks.length>10000)fail("cub_dump_invalid");
    return {version,rows:r.bookmarks};
  }
- function targetReadback(raw,mediaKey,group){
+ function targetReadback(raw,mediaKey,group,expected){
    const m=typeof mediaKey==="string"&&mediaKey.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
    if(!m||!["book","wath","history","like"].includes(group))return {state:"unknown"};
    let d;try{d=cubDump(raw);}catch(_){return {state:"unknown"};}
    let matches=0;
+   const conflict=reason=>({state:"conflict",version:d.version,reason});
+   const norm=x=>typeof x==="string"?x.normalize("NFKC").toLowerCase().replace(/ё/g,"е").replace(/[^\p{L}\p{N}]/gu,""):"";
+   const legacy=group==="history"&&obj(expected)&&String(expected.id)===m[2]&&expected.source==="tmdb";
+   const tv=m[1]==="tv",orig=tv?"original_name":"original_title",local=tv?"name":"title",date=tv?"first_air_date":"release_date";
+   function legacyMatches(card){
+     if(!legacy||!obj(card)||![undefined,null,"","tmdb","cub"].includes(card.source))return false;
+     const other=tv?"original_title":"original_name",otherDate=tv?"release_date":"first_air_date";
+     if(card[other]||card[otherDate]||card.media_type&&card.media_type!==m[1]||card.type&&["movie","tv"].includes(card.type)&&card.type!==m[1])return false;
+     const year=String(card[date]||"").slice(0,4),wanted=String(expected[date]||"").slice(0,4);
+     if(!/^(19|20)\d{2}$/.test(year)||year!==wanted)return false;
+     const oldOriginal=norm(card[orig]),wantedOriginal=norm(expected[orig]);
+     if(oldOriginal)return !!wantedOriginal&&oldOriginal===wantedOriginal;
+     return ["tmdb","cub"].includes(card.source)&&norm(card[local]).length>=3&&norm(card[local])===norm(expected[local]);
+   }
    for(const row of d.rows){
-     if(!obj(row)||typeof row.type!=="string"||!row.type||
-        !["string","number"].includes(typeof row.card_id)||!String(row.card_id).trim())return {state:"unknown"};
+     if(!obj(row)||typeof row.type!=="string"||!row.type||!["string","number"].includes(typeof row.card_id)||!String(row.card_id).trim())return {state:"unknown"};
      let card=row.data;
      if(typeof card==="string"){try{card=JSON.parse(card);}catch(_){card=null;}}
      function alias(x){if(!["string","number"].includes(typeof x)||!String(x).trim())return "";const v=Number(x);return Number.isSafeInteger(v)&&v>0?String(v):"";}
@@ -154,11 +167,17 @@ function createReadAdapters(){
        if(!/^[1-9]\d{0,11}$/.test(id)&&(!obj(card)||!["string","number"].includes(typeof card.id)||!String(card.id).trim()))return {state:"unknown"};
        continue;
      }
-     const kind=obj(card)&&card.original_name&&!card.original_title?"tv":obj(card)&&card.original_title&&!card.original_name?"movie":"";
-     if(id!==m[2]||!obj(card)||String(card.id)!==m[2]||!["tmdb","cub"].includes(card.source)||kind!==m[1])return {state:"conflict",version:d.version};
+     if(id!==m[2]||!obj(card)||String(card.id)!==m[2])return conflict("readback_conflict_alias");
+     const kind=card.original_name&&!card.original_title?"tv":card.original_title&&!card.original_name?"movie":"";
+     if(kind&&kind!==m[1])return conflict("readback_conflict_type");
+     if(!["tmdb","cub"].includes(card.source)){
+       if(![undefined,null,""].includes(card.source))return conflict("readback_conflict_source");
+       if(!legacyMatches(card))return conflict("readback_conflict_legacy");
+     }else if(kind!==m[1]&&!legacyMatches(card))return conflict("readback_conflict_type");
+     if(legacy&&(card.media_type&&card.media_type!==m[1]||card.type&&["movie","tv"].includes(card.type)&&card.type!==m[1]))return conflict("readback_conflict_type");
      if(row.type===group)matches++;
    }
-   return {state:matches>1?"conflict":matches===1?"present":"absent",version:d.version};
+   return matches>1?conflict("readback_conflict_duplicate"):{state:matches===1?"present":"absent",version:d.version};
  }
  async function cubProbe({get,context,cardKey=null,timeline=false}){
    if(cardKey!==null&&(typeof cardKey!=="string"||!/^(movie|tv)_[1-9]\d{0,11}$/.test(cardKey)))fail("card_key_invalid");

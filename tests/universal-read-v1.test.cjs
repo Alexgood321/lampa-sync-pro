@@ -55,3 +55,18 @@ async function runTests(core,check){
  for(const [name,fn] of cases)await check(name,fn);
 }
 test('read-only provider contracts',async t=>{await runTests(core,async(name,fn)=>{await t.test(name,async()=>assert.equal(await fn(),true));});});
+
+test('history legacy card fallback requires matching independently obtained metadata',()=>{
+ const expected={id:100,source:"tmdb",original_title:"Film",title:"Фильм",release_date:"2021-01-01"};
+ const row=data=>({type:"history",card_id:100,data});
+ const dump=bookmarks=>({version:10,bookmarks});
+ const check=data=>core.targetReadback(dump([row(data)]),"tmdb:movie:100","history",expected);
+ assert.equal(check({id:100,original_title:"Film",release_date:"2021-02-01"}).state,"present");
+ assert.equal(check({id:100,original_title:"Other",release_date:"2021-02-01"}).reason,"readback_conflict_legacy");
+ assert.equal(check({id:100,source:"kp",original_title:"Film",release_date:"2021-02-01"}).reason,"readback_conflict_source");
+ assert.equal(check({id:100,source:"tmdb",title:"Фильм",release_date:"2021-02-01"}).state,"present");
+ assert.equal(check({id:100,source:"tmdb",title:"Фильм",release_date:"2022-02-01"}).state,"conflict");
+ assert.equal(check({id:100,title:"Фильм",release_date:"2021-02-01"}).state,"conflict");
+ assert.equal(check({id:100,source:"tmdb",original_name:"TV",first_air_date:"2021-01-01"}).reason,"readback_conflict_type");
+ assert.equal(core.targetReadback(dump([row({id:100,original_title:"Film",release_date:"2021-02-01"})]),"tmdb:movie:100","book",expected).state,"conflict");
+});
