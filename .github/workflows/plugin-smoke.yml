@@ -1,7 +1,7 @@
 name: Lampa Sync Pro · plugin smoke
 on:
   push:
-    branches: [main, feature/universal-observation-report-20261208, feature/universal-scan-feedback-20261208, feature/universal-cloud-delivery-20261208, feature/universal-auto-mapping-20261208, feature/universal-history-20261208, feature/universal-history-row-accounting-20261208]
+    branches: [main, feature/universal-observation-report-20261208, feature/universal-scan-feedback-20261208, feature/universal-cloud-delivery-20261208, feature/universal-auto-mapping-20261208, feature/universal-history-20261208, feature/universal-history-row-accounting-20261208, feature/universal-history-delta-20261209]
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'
@@ -195,3 +195,8 @@ jobs:
         run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/universal_history_v1.sql
       - name: Universal history pilot and auto authorization regression
         run: psql -v ON_ERROR_STOP=1 -f tests/universal_history_v1.sql
+
+      - name: Universal delta history migration
+        run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/universal_history_delta_v1.sql
+      - name: Universal delta history regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/universal_history_delta_v1.sql
