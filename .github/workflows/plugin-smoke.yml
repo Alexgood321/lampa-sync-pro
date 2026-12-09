@@ -46,6 +46,8 @@ jobs:
         run: node --test tests/episode-view-v1.test.cjs
       - name: KinoPub one-shot plan and identity
         run: node --test tests/kinopub-import-plan.test.cjs
+      - name: KinoPub full synthetic client import (88 rows, CUB receipt)
+        run: node --test tests/kinopub-import-runtime.test.cjs
       - name: HDRezka v1 contract (isolated)
         run: node --test tests/hdrezka_contract_smoke.js
       - name: Universal CUB standalone diagnostic
