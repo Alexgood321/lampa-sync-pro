@@ -3981,6 +3981,7 @@ function createHistoryObservation(){
       if(!['pending','leased','attempted','uncertain','confirmed','suppressed'].includes(r.status))throw Error('history_'+r.status);
       hConsume(c,item.sourceId);return r.status;
     }
+    async function hWorkFeedback(c,media){if(hContext(c))try{await hCloud(c,'work_feedback',{media:media});}catch(ignore){}}
     async function hDrain(c){
       var jobs=await hCloud(c,'work');
       if(jobs.status!=='work'||!Array.isArray(jobs.items))throw Error('history_work_failed');
@@ -3994,12 +3995,12 @@ function createHistoryObservation(){
           var old=await freshCub(c),r=cubReader.targetReadback(old,j.media_key,'history');
           if(j.state==='attempted')await hCloud(c,'expire',{media:j.media_key});
           if(r.state==='present')await hCloud(c,'reconcile',{media:j.media_key,revision:r.version,observation:'present'});
-          continue;
+          await hWorkFeedback(c,j.media_key);continue;
         }
-        if(!hValid(c,j.source_id))continue;
+        if(!hValid(c,j.source_id)){await hWorkFeedback(c,j.media_key);continue;}
         processed++;
         var card=canon(await tmdb(c,m[1]+'/'+m[2]+'?append_to_response=external_ids'),m[1]);
-        if(!card||card.media!==j.media_key||!hValid(c,j.source_id))continue;
+        if(!card||card.media!==j.media_key||!hValid(c,j.source_id)){await hWorkFeedback(c,j.media_key);continue;}
         function current(){return hValid(c,j.source_id)?{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile,sessionEpoch:'same_live_context'}:null;}
         var result=await cubExecutor.deliver({enabled:true,capabilityVerified:true,legacyHistoryVerified:true,group:'history',media:j.media_key,card:card.card,
           worker:c.device,binding:{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile},context:current,
@@ -4008,7 +4009,7 @@ function createHistoryObservation(){
           cub:{dump:function(){if(!current())throw Error('scope_changed');return freshCub(c);},add:function(payload){if(!current())throw Error('scope_changed');return bounded(L.Account.Api.load('bookmarks/add',{},payload),10000,'cub_post_timeout');}}});
         historyStatus=result.status;
         if(result.status==='confirmed'&&same(c)&&L.Account.Bookmarks&&typeof L.Account.Bookmarks.update==='function')try{L.Account.Bookmarks.update();}catch(ignore){}
-        }catch(e){historyStatus=errorCode(e);}
+        }catch(e){historyStatus=errorCode(e);if(j&&typeof j.media_key==='string')await hWorkFeedback(c,j.media_key);}
       }
       await hServer(c);
     }

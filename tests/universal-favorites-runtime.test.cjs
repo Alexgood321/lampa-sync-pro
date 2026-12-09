@@ -38,7 +38,7 @@ function fixture(opts={}){
      }
      if(a==='cycle')return out('cycle_saved');
      if(a==='health')return out('health',{watchdog:'healthy',failures:0});
-     if(a==='candidate_feedback')return out('feedback_saved');
+     if(a==='candidate_feedback'||a==='work_feedback')return out('feedback_saved');
      if(a==='lookup')return out('not_found');
      if(a==='enable_auto'){assert.ok(hPilot);hAuto=true;return out('auto_enabled');}
      if(a==='disable_auto'){hAuto=false;return out('auto_disabled');}

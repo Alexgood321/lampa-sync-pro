@@ -169,7 +169,7 @@ begin
  if u is null then raise exception 'not_authenticated' using errcode='42501';end if;
  if p_device is null or p_cub_user is null or p_cub_user !~ '^[A-Za-z0-9_-]{1,60}$'
  or p_cub_profile is null or p_cub_profile !~ '^[A-Za-z0-9_-]{1,60}$' or p_source is null or length(p_source) not between 1 and 1024
- or p_action is null or p_action not in ('bind','status','pause','enable_auto','disable_auto','seed','snapshot','health','cycle','candidate_feedback','lookup','enqueue','work','claim','observe','arm','finish','expire','reconcile')
+ or p_action is null or p_action not in ('bind','status','pause','enable_auto','disable_auto','seed','snapshot','health','cycle','candidate_feedback','work_feedback','lookup','enqueue','work','claim','observe','arm','finish','expire','reconcile')
  or jsonb_typeof(p_data) is distinct from 'object' or octet_length(p_data::text)>500000 then
    return jsonb_build_object('status','invalid_request');
  end if;
@@ -207,12 +207,22 @@ begin
  if not h.enabled then return jsonb_build_object('status','paused');end if;
  if p_action='health' then return lsp_universal_private.reliability_health(u);end if;
  if p_action='cycle' then return lsp_universal_private.reliability_cycle(u,p_data);end if;
- -- Capture source evidence even while CUB is unavailable. Delivery still
- -- requires a successful seed, fresh readback and all existing guards.
+ -- Capture source evidence even while CUB is unavailable.
  if p_action='snapshot' then return lsp_universal_private.history_snapshot(u,p_data);end if;
  if p_action='candidate_feedback' then
    sid:=p_data->>'source_id';ev:=p_data->>'reason';
-   if sid is null or sid !~ '^[1-9][0-9]{0,11}
+   if sid is null or sid !~ '^[1-9][0-9]{0,11}$' or ev is null or ev !~ '^[a-z_]{1,60}$' then return jsonb_build_object('status','invalid_feedback');end if;
+   update lsp_universal_private.history_observed_source s set
+     attempts=least(s.attempts+1,1000),last_error=ev,
+     retry_after=clock_timestamp()+make_interval(secs=>least(21600,60*(1<<least(s.attempts,8)))),
+     review_reason=case when s.attempts>=4 then 'mapping_review' else s.review_reason end,
+     review_from_ms=case when s.attempts>=4 then s.eligible_from_ms else s.review_from_ms end
+   where s.owner_id=u and s.source_id=sid and s.eligible_to_ms is not null and s.review_reason is null
+     and not exists(select 1 from lsp_universal_private.history_intent i where i.owner_id=u and i.source_id=sid);
+   if not found then return jsonb_build_object('status','feedback_ignored');end if;
+   return jsonb_build_object('status','feedback_saved');
+ end if;
+ if p_action='seed' then
    v:=p_data->>'revision';
    if v is null or v !~ '^[0-9]{1,16}$' or jsonb_typeof(p_data->'keys') is distinct from 'array' then return jsonb_build_object('status','invalid_seed');end if;
    rev:=v::bigint;
@@ -239,6 +249,13 @@ begin
  end if;
  m:=p_data->>'media';
  if m is null or m !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$' then return jsonb_build_object('status','invalid_media');end if;
+ if p_action='work_feedback' then
+   -- Rotate skipped/stalled work, never reset an attempt or permit a POST.
+   update lsp_universal_private.delivery set updated_at=clock_timestamp()
+     where owner_id=u and target_scope=tgt and target_group='history' and media_key=m
+     and state in ('pending','leased','attempted','uncertain');
+   return jsonb_build_object('status','feedback_saved');
+ end if;
  if p_action='enqueue' then
    sid:=p_data->>'source_id';ev:=p_data->>'evidence';ext:=p_data->>'external_id';mode:=p_data->>'mode';
    if sid is null or sid !~ '^[1-9][0-9]{0,11}$' or ev is null or ev not in ('manual_confirmed','verified_external_id','matched_metadata') or mode is null or mode not in ('manual','auto','auto_delta') or
@@ -254,7 +271,7 @@ begin
    if mode='auto' and (at_ms is null or prev_ms is null or at_ms<=prev_ms or at_ms>now_ms+120000 or at_ms<now_ms-2592000000) then return jsonb_build_object('status','date_unverified');end if;
    if mode='auto_delta' then
       select * into delta_state from lsp_universal_private.history_scan_state where owner_id=u;
-      if not found or not delta_state.safe then return jsonb_build_object('status','snapshot_unverified');end if;
+      if not found or not delta_state.safe or delta_state.scanned_ms<now_ms-900000 then return jsonb_build_object('status','snapshot_unverified');end if;
       select s.eligible_from_ms,s.eligible_to_ms into prev_ms,detected_ms
         from lsp_universal_private.history_observed_source s
         where s.owner_id=u and s.source_id=sid and s.last_scan=delta_state.scan_no
@@ -294,6 +311,7 @@ begin
      join lsp_universal_private.history_observed_source os on os.owner_id=i.owner_id and os.source_id=i.source_id and os.last_scan=st.scan_no
      where i.owner_id=u and i.media_key=m and i.intent_mode='auto_delta'
        and os.eligible_to_ms is not null and os.review_reason is null
+       and st.scanned_ms>=floor(extract(epoch from clock_timestamp())*1000)::bigint-900000
        and exists(select 1 from lsp_universal_private.history_observed_row ro where ro.owner_id=u and ro.source_id=i.source_id and ro.last_scan=st.scan_no and not ro.quarantined)
    ) then return jsonb_build_object('status','delta_unverified');end if;
  end if;
@@ -317,228 +335,4 @@ begin
 end;$$;
 revoke all on function lsp_universal_private.history_gateway(text,uuid,text,text,text,jsonb) from public,anon;
 grant execute on function lsp_universal_private.history_gateway(text,uuid,text,text,text,jsonb) to authenticated;
- or ev is null or ev !~ '^[a-z_]{1,60}
-   v:=p_data->>'revision';
-   if v is null or v !~ '^[0-9]{1,16}$' or jsonb_typeof(p_data->'keys') is distinct from 'array' then return jsonb_build_object('status','invalid_seed');end if;
-   rev:=v::bigint;
-   if jsonb_array_length(p_data->'keys')>10000 or exists(select 1 from jsonb_array_elements(p_data->'keys') j(v) where jsonb_typeof(j.v)<>'string' or (j.v#>>'{}') !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$') then return jsonb_build_object('status','invalid_seed');end if;
-   if h.seed_revision is not null and rev<h.seed_revision then return jsonb_build_object('status','stale_seed');end if;
-   insert into lsp_universal_private.seen_history(owner_id,media_key) select u,j.v from jsonb_array_elements_text(p_data->'keys') j(v) on conflict do nothing;
-   update lsp_universal_private.history_config set seed_revision=rev where owner_id=u;
-   return jsonb_build_object('status','seeded','revision',rev);
- end if;
- if h.seed_revision is null then return jsonb_build_object('status','seed_required');end if;
- if p_action='snapshot' then return lsp_universal_private.history_snapshot(u,p_data);end if;
- if p_action='lookup' then
-   sid:=p_data->>'source_id';
-   if sid is null or sid !~ '^[1-9][0-9]{0,11}$' then return jsonb_build_object('status','invalid_source');end if;
-   select mp.media_key,mp.evidence,mp.external_id into m,ev,ext from lsp_universal_private.mapping mp where mp.owner_id=u and mp.source_id=sid;
-   if not found then return jsonb_build_object('status','not_found');end if;
-   return jsonb_build_object('status','mapped','media',m,'evidence',ev,'external_id',ext);
- elsif p_action='work' then
-   select coalesce(jsonb_agg(to_jsonb(q)),'[]'::jsonb) into rows from (
-     select d.media_key,d.state,(select min(i.source_id) from lsp_universal_private.history_intent i where i.owner_id=u and i.media_key=d.media_key) source_id
-     from lsp_universal_private.delivery d where d.owner_id=u and d.target_scope=tgt and d.target_group='history' and d.state in ('pending','leased','attempted','uncertain')
-     order by case when d.state in ('pending','leased') then 0 else 1 end,d.created_at limit 10
-   ) q;
-   return jsonb_build_object('status','work','items',rows);
- end if;
- m:=p_data->>'media';
- if m is null or m !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$' then return jsonb_build_object('status','invalid_media');end if;
- if p_action='enqueue' then
-   sid:=p_data->>'source_id';ev:=p_data->>'evidence';ext:=p_data->>'external_id';mode:=p_data->>'mode';
-   if sid is null or sid !~ '^[1-9][0-9]{0,11}$' or ev is null or ev not in ('manual_confirmed','verified_external_id','matched_metadata') or mode is null or mode not in ('manual','auto','auto_delta') or
-      (ev='verified_external_id' and (ext is null or ext !~ '^tt[0-9]{7,12}$')) or (ev in ('manual_confirmed','matched_metadata') and ext is not null) then return jsonb_build_object('status','mapping_rejected');end if;
-   if mode in ('auto','auto_delta') and not(h.pilot_confirmed and h.auto_enabled) then return jsonb_build_object('status','pilot_required');end if;
-   if p_data->>'source_date_ms' is not null then
-      v:=p_data->>'source_date_ms';if v !~ '^[0-9]{1,16}$' then return jsonb_build_object('status','invalid_observation');end if;at_ms:=v::bigint;
-   end if;
-   if p_data->>'previous_scan_ms' is not null then
-      v:=p_data->>'previous_scan_ms';if v !~ '^[0-9]{1,16}$' then return jsonb_build_object('status','invalid_observation');end if;prev_ms:=v::bigint;
-   end if;
-   now_ms:=floor(extract(epoch from clock_timestamp())*1000)::bigint;
-   if mode='auto' and (at_ms is null or prev_ms is null or at_ms<=prev_ms or at_ms>now_ms+120000 or at_ms<now_ms-2592000000) then return jsonb_build_object('status','date_unverified');end if;
-   if mode='auto_delta' then
-      select * into delta_state from lsp_universal_private.history_scan_state where owner_id=u;
-      if not found or not delta_state.safe then return jsonb_build_object('status','snapshot_unverified');end if;
-      select s.eligible_from_ms,s.eligible_to_ms into prev_ms,detected_ms
-        from lsp_universal_private.history_observed_source s
-        where s.owner_id=u and s.source_id=sid and s.last_scan=delta_state.scan_no
-          and s.eligible_from_ms is not null and s.eligible_to_ms> s.eligible_from_ms
-          and s.eligible_to_ms>=now_ms-172800000
-          and exists(select 1 from lsp_universal_private.history_observed_row ro where ro.owner_id=u and ro.source_id=sid and ro.last_scan=delta_state.scan_no and not ro.quarantined);
-      if not found then return jsonb_build_object('status','delta_unverified');end if;
-      -- Exact playback timestamp, if supplied, remains distinct from detection.
-      if at_ms is not null and (at_ms>now_ms+120000 or at_ms<now_ms-2592000000) then return jsonb_build_object('status','date_unverified');end if;
-   end if;
-   if p_data->>'season' is not null then v:=p_data->>'season';if v !~ '^[0-9]{1,3}$' then return jsonb_build_object('status','invalid_observation');end if;sn:=v::int;end if;
-   if p_data->>'episode' is not null then v:=p_data->>'episode';if v !~ '^[1-9][0-9]{0,3}$' then return jsonb_build_object('status','invalid_observation');end if;ep:=v::int;end if;
-   if (sn is null)<>(ep is null) or (m like 'tmdb:movie:%' and sn is not null) or jsonb_typeof(p_data->'watched_marker') is distinct from 'boolean' then return jsonb_build_object('status','invalid_observation');end if;
-   marker:=(p_data->>'watched_marker')::boolean;
-   select media_key into oldm from lsp_universal_private.mapping where owner_id=u and source_id=sid;
-   if found and oldm<>m then return jsonb_build_object('status','mapping_conflict');end if;
-   if mode in ('auto','auto_delta') and ev='manual_confirmed' and oldm is null then return jsonb_build_object('status','mapping_rejected');end if;
-   r:=lsp_universal_private.transition('enqueue',tgt,'history',m,src,sid);
-   if r->>'status' in ('event_conflict','numeric_alias_conflict') then return r;end if;
-   insert into lsp_universal_private.mapping(owner_id,source_id,media_key,evidence,external_id) values(u,sid,m,ev,ext) on conflict do nothing;
-   insert into lsp_universal_private.history_intent(owner_id,source_id,media_key,intent_mode,source_date_ms,previous_scan_ms,season,episode,watched_marker,detected_scan_ms)
-      values(u,sid,m,mode,at_ms,prev_ms,sn,ep,marker,detected_ms) on conflict do nothing;
-   if exists(select 1 from lsp_universal_private.seen_history where owner_id=u and media_key=m) and r->>'status'='pending' then
-     update lsp_universal_private.delivery set state='suppressed',updated_at=clock_timestamp()
-       where owner_id=u and target_scope=tgt and target_group='history' and media_key=m and state='pending';
-     return jsonb_build_object('status','suppressed');
-   end if;
-   return r;
- end if;
- if not exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m) then return jsonb_build_object('status','mapping_required');end if;
- if p_action in ('claim','arm') and not h.auto_enabled and not exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m and intent_mode='manual') then return jsonb_build_object('status','auto_disabled');end if;
- if p_action in ('claim','arm') and exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m and intent_mode='auto_delta')
-   and not exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m and intent_mode='manual') then
-   if not exists(
-     select 1 from lsp_universal_private.history_intent i
-     join lsp_universal_private.history_scan_state st on st.owner_id=i.owner_id and st.safe
-     join lsp_universal_private.history_observed_source os on os.owner_id=i.owner_id and os.source_id=i.source_id and os.last_scan=st.scan_no
-     where i.owner_id=u and i.media_key=m and i.intent_mode='auto_delta'
-       and os.eligible_to_ms>=floor(extract(epoch from clock_timestamp())*1000)::bigint-172800000
-       and exists(select 1 from lsp_universal_private.history_observed_row ro where ro.owner_id=u and ro.source_id=i.source_id and ro.last_scan=st.scan_no and not ro.quarantined)
-   ) then return jsonb_build_object('status','delta_unverified');end if;
- end if;
- if p_action='claim' and exists(select 1 from lsp_universal_private.seen_history where owner_id=u and media_key=m) then
-   update lsp_universal_private.delivery set state='suppressed',updated_at=clock_timestamp() where owner_id=u and target_scope=tgt and target_group='history' and media_key=m and state='pending';
- end if;
- if p_data ? 'revision' and p_data->>'revision' is not null then
-   v:=p_data->>'revision';if v !~ '^[0-9]{1,16}$' then return jsonb_build_object('status','invalid_revision');end if;rev:=v::bigint;
- end if;
- v:=p_data->>'fence';
- if v is not null and v !~ '^[0-9]{1,16}$' then return jsonb_build_object('status','invalid_fence');end if;
- select state into prior_state from lsp_universal_private.delivery where owner_id=u and target_scope=tgt and target_group='history' and media_key=m;
- r:=lsp_universal_private.transition(p_action,tgt,'history',m,null,null,p_device,v::bigint,rev,p_data->>'observation');
- if r->>'status'='confirmed' then
-   insert into lsp_universal_private.seen_history(owner_id,media_key) values(u,m) on conflict do nothing;
-   if p_action='finish' and prior_state='attempted' and exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m and intent_mode='manual') then
-     update lsp_universal_private.history_config set pilot_confirmed=true where owner_id=u;
-   end if;
- end if;
- return r;
-end;$$;
-revoke all on function lsp_universal_private.history_gateway(text,uuid,text,text,text,jsonb) from public,anon;
-grant execute on function lsp_universal_private.history_gateway(text,uuid,text,text,text,jsonb) to authenticated;
- then return jsonb_build_object('status','invalid_feedback');end if;
-   update lsp_universal_private.history_observed_source s set
-     attempts=least(s.attempts+1,1000),last_error=ev,
-     retry_after=clock_timestamp()+make_interval(secs=>least(21600,60*(1<<least(s.attempts,8)))),
-     review_reason=case when s.attempts>=4 then 'mapping_review' else s.review_reason end,
-     review_from_ms=case when s.attempts>=4 then s.eligible_from_ms else s.review_from_ms end
-   where s.owner_id=u and s.source_id=sid and s.eligible_to_ms is not null and s.review_reason is null
-     and not exists(select 1 from lsp_universal_private.history_intent i where i.owner_id=u and i.source_id=sid);
-   if not found then return jsonb_build_object('status','feedback_ignored');end if;
-   return jsonb_build_object('status','feedback_saved');
- end if;
- if p_action='seed' then
-   v:=p_data->>'revision';
-   if v is null or v !~ '^[0-9]{1,16}$' or jsonb_typeof(p_data->'keys') is distinct from 'array' then return jsonb_build_object('status','invalid_seed');end if;
-   rev:=v::bigint;
-   if jsonb_array_length(p_data->'keys')>10000 or exists(select 1 from jsonb_array_elements(p_data->'keys') j(v) where jsonb_typeof(j.v)<>'string' or (j.v#>>'{}') !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$') then return jsonb_build_object('status','invalid_seed');end if;
-   if h.seed_revision is not null and rev<h.seed_revision then return jsonb_build_object('status','stale_seed');end if;
-   insert into lsp_universal_private.seen_history(owner_id,media_key) select u,j.v from jsonb_array_elements_text(p_data->'keys') j(v) on conflict do nothing;
-   update lsp_universal_private.history_config set seed_revision=rev where owner_id=u;
-   return jsonb_build_object('status','seeded','revision',rev);
- end if;
- if h.seed_revision is null then return jsonb_build_object('status','seed_required');end if;
- if p_action='snapshot' then return lsp_universal_private.history_snapshot(u,p_data);end if;
- if p_action='lookup' then
-   sid:=p_data->>'source_id';
-   if sid is null or sid !~ '^[1-9][0-9]{0,11}$' then return jsonb_build_object('status','invalid_source');end if;
-   select mp.media_key,mp.evidence,mp.external_id into m,ev,ext from lsp_universal_private.mapping mp where mp.owner_id=u and mp.source_id=sid;
-   if not found then return jsonb_build_object('status','not_found');end if;
-   return jsonb_build_object('status','mapped','media',m,'evidence',ev,'external_id',ext);
- elsif p_action='work' then
-   select coalesce(jsonb_agg(to_jsonb(q)),'[]'::jsonb) into rows from (
-     select d.media_key,d.state,(select min(i.source_id) from lsp_universal_private.history_intent i where i.owner_id=u and i.media_key=d.media_key) source_id
-     from lsp_universal_private.delivery d where d.owner_id=u and d.target_scope=tgt and d.target_group='history' and d.state in ('pending','leased','attempted','uncertain')
-     order by case when d.state in ('pending','leased') then 0 else 1 end,d.created_at limit 10
-   ) q;
-   return jsonb_build_object('status','work','items',rows);
- end if;
- m:=p_data->>'media';
- if m is null or m !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$' then return jsonb_build_object('status','invalid_media');end if;
- if p_action='enqueue' then
-   sid:=p_data->>'source_id';ev:=p_data->>'evidence';ext:=p_data->>'external_id';mode:=p_data->>'mode';
-   if sid is null or sid !~ '^[1-9][0-9]{0,11}$' or ev is null or ev not in ('manual_confirmed','verified_external_id','matched_metadata') or mode is null or mode not in ('manual','auto','auto_delta') or
-      (ev='verified_external_id' and (ext is null or ext !~ '^tt[0-9]{7,12}$')) or (ev in ('manual_confirmed','matched_metadata') and ext is not null) then return jsonb_build_object('status','mapping_rejected');end if;
-   if mode in ('auto','auto_delta') and not(h.pilot_confirmed and h.auto_enabled) then return jsonb_build_object('status','pilot_required');end if;
-   if p_data->>'source_date_ms' is not null then
-      v:=p_data->>'source_date_ms';if v !~ '^[0-9]{1,16}$' then return jsonb_build_object('status','invalid_observation');end if;at_ms:=v::bigint;
-   end if;
-   if p_data->>'previous_scan_ms' is not null then
-      v:=p_data->>'previous_scan_ms';if v !~ '^[0-9]{1,16}$' then return jsonb_build_object('status','invalid_observation');end if;prev_ms:=v::bigint;
-   end if;
-   now_ms:=floor(extract(epoch from clock_timestamp())*1000)::bigint;
-   if mode='auto' and (at_ms is null or prev_ms is null or at_ms<=prev_ms or at_ms>now_ms+120000 or at_ms<now_ms-2592000000) then return jsonb_build_object('status','date_unverified');end if;
-   if mode='auto_delta' then
-      select * into delta_state from lsp_universal_private.history_scan_state where owner_id=u;
-      if not found or not delta_state.safe then return jsonb_build_object('status','snapshot_unverified');end if;
-      select s.eligible_from_ms,s.eligible_to_ms into prev_ms,detected_ms
-        from lsp_universal_private.history_observed_source s
-        where s.owner_id=u and s.source_id=sid and s.last_scan=delta_state.scan_no
-          and s.eligible_from_ms is not null and s.eligible_to_ms> s.eligible_from_ms
-          and s.eligible_to_ms>=now_ms-172800000
-          and exists(select 1 from lsp_universal_private.history_observed_row ro where ro.owner_id=u and ro.source_id=sid and ro.last_scan=delta_state.scan_no and not ro.quarantined);
-      if not found then return jsonb_build_object('status','delta_unverified');end if;
-      -- Exact playback timestamp, if supplied, remains distinct from detection.
-      if at_ms is not null and (at_ms>now_ms+120000 or at_ms<now_ms-2592000000) then return jsonb_build_object('status','date_unverified');end if;
-   end if;
-   if p_data->>'season' is not null then v:=p_data->>'season';if v !~ '^[0-9]{1,3}$' then return jsonb_build_object('status','invalid_observation');end if;sn:=v::int;end if;
-   if p_data->>'episode' is not null then v:=p_data->>'episode';if v !~ '^[1-9][0-9]{0,3}$' then return jsonb_build_object('status','invalid_observation');end if;ep:=v::int;end if;
-   if (sn is null)<>(ep is null) or (m like 'tmdb:movie:%' and sn is not null) or jsonb_typeof(p_data->'watched_marker') is distinct from 'boolean' then return jsonb_build_object('status','invalid_observation');end if;
-   marker:=(p_data->>'watched_marker')::boolean;
-   select media_key into oldm from lsp_universal_private.mapping where owner_id=u and source_id=sid;
-   if found and oldm<>m then return jsonb_build_object('status','mapping_conflict');end if;
-   if mode in ('auto','auto_delta') and ev='manual_confirmed' and oldm is null then return jsonb_build_object('status','mapping_rejected');end if;
-   r:=lsp_universal_private.transition('enqueue',tgt,'history',m,src,sid);
-   if r->>'status' in ('event_conflict','numeric_alias_conflict') then return r;end if;
-   insert into lsp_universal_private.mapping(owner_id,source_id,media_key,evidence,external_id) values(u,sid,m,ev,ext) on conflict do nothing;
-   insert into lsp_universal_private.history_intent(owner_id,source_id,media_key,intent_mode,source_date_ms,previous_scan_ms,season,episode,watched_marker,detected_scan_ms)
-      values(u,sid,m,mode,at_ms,prev_ms,sn,ep,marker,detected_ms) on conflict do nothing;
-   if exists(select 1 from lsp_universal_private.seen_history where owner_id=u and media_key=m) and r->>'status'='pending' then
-     update lsp_universal_private.delivery set state='suppressed',updated_at=clock_timestamp()
-       where owner_id=u and target_scope=tgt and target_group='history' and media_key=m and state='pending';
-     return jsonb_build_object('status','suppressed');
-   end if;
-   return r;
- end if;
- if not exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m) then return jsonb_build_object('status','mapping_required');end if;
- if p_action in ('claim','arm') and not h.auto_enabled and not exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m and intent_mode='manual') then return jsonb_build_object('status','auto_disabled');end if;
- if p_action in ('claim','arm') and exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m and intent_mode='auto_delta')
-   and not exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m and intent_mode='manual') then
-   if not exists(
-     select 1 from lsp_universal_private.history_intent i
-     join lsp_universal_private.history_scan_state st on st.owner_id=i.owner_id and st.safe
-     join lsp_universal_private.history_observed_source os on os.owner_id=i.owner_id and os.source_id=i.source_id and os.last_scan=st.scan_no
-     where i.owner_id=u and i.media_key=m and i.intent_mode='auto_delta'
-       and os.eligible_to_ms>=floor(extract(epoch from clock_timestamp())*1000)::bigint-172800000
-       and exists(select 1 from lsp_universal_private.history_observed_row ro where ro.owner_id=u and ro.source_id=i.source_id and ro.last_scan=st.scan_no and not ro.quarantined)
-   ) then return jsonb_build_object('status','delta_unverified');end if;
- end if;
- if p_action='claim' and exists(select 1 from lsp_universal_private.seen_history where owner_id=u and media_key=m) then
-   update lsp_universal_private.delivery set state='suppressed',updated_at=clock_timestamp() where owner_id=u and target_scope=tgt and target_group='history' and media_key=m and state='pending';
- end if;
- if p_data ? 'revision' and p_data->>'revision' is not null then
-   v:=p_data->>'revision';if v !~ '^[0-9]{1,16}$' then return jsonb_build_object('status','invalid_revision');end if;rev:=v::bigint;
- end if;
- v:=p_data->>'fence';
- if v is not null and v !~ '^[0-9]{1,16}$' then return jsonb_build_object('status','invalid_fence');end if;
- select state into prior_state from lsp_universal_private.delivery where owner_id=u and target_scope=tgt and target_group='history' and media_key=m;
- r:=lsp_universal_private.transition(p_action,tgt,'history',m,null,null,p_device,v::bigint,rev,p_data->>'observation');
- if r->>'status'='confirmed' then
-   insert into lsp_universal_private.seen_history(owner_id,media_key) values(u,m) on conflict do nothing;
-   if p_action='finish' and prior_state='attempted' and exists(select 1 from lsp_universal_private.history_intent where owner_id=u and media_key=m and intent_mode='manual') then
-     update lsp_universal_private.history_config set pilot_confirmed=true where owner_id=u;
-   end if;
- end if;
- return r;
-end;$$;
-revoke all on function lsp_universal_private.history_gateway(text,uuid,text,text,text,jsonb) from public,anon;
-grant execute on function lsp_universal_private.history_gateway(text,uuid,text,text,text,jsonb) to authenticated;
-
 commit;
