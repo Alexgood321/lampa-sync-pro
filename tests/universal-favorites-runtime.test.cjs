@@ -20,7 +20,7 @@ function fixture(opts={}){
       calls.push(p);
       if(p==='bookmarks/add'){if(post.type==='history'){assert.equal(hQueue.get('tmdb:movie:'+post.card_id).state,'attempted');}else assert.equal(queueState,'attempted');posts.push(post);rows.push({type:post.type,card_id:post.card_id,data:post.data});revision++;return {};}
       if(p.startsWith('history/list'))return {history:[],total:0};
-      assert.equal(p,'bookmarks/dump');return {version:revision,bookmarks:rows.slice()};
+      assert.equal(p,'bookmarks/dump');if(cubFault)throw Error('cub_read_failed');return {version:revision,bookmarks:rows.slice()};
    };
  }
  function cloudRequest(method,path,payload,credential,done){
@@ -36,6 +36,9 @@ function fixture(opts={}){
        for(const r of d.rows){if(safe&&hSafe&&hScan&&!hSeen.has(r.source_id)&&!r.quarantined)hEligible.push(r.source_id);if(r.source_id)hSeen.add(r.source_id);}
        hSafe=safe;hScan++;return out('snapshot_saved',{safe,scan_no:hScan,eligible:hEligible.filter(id=>!Array.from(hQueue.values()).some(j=>j.source_id===id)&&d.rows.some(r=>r.source_id===id&&!r.quarantined))});
      }
+     if(a==='cycle')return out('cycle_saved');
+     if(a==='health')return out('health',{watchdog:'healthy',failures:0});
+     if(a==='candidate_feedback')return out('feedback_saved');
      if(a==='lookup')return out('not_found');
      if(a==='enable_auto'){assert.ok(hPilot);hAuto=true;return out('auto_enabled');}
      if(a==='disable_auto'){hAuto=false;return out('auto_disabled');}
@@ -152,15 +155,15 @@ test('unknown quarantined row still blocks automatic delta, manual confirmation 
 test('history timer remains independent after failed favorites scan and automatically delivers a new delta',async()=>{
  const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
  f.setHistory([hrow(123),hrow(125)]);await historyMenu(f,'scan');f.pilot.historyReport();let r=f.reports.at(-1);r.onSelect(r.items.find(x=>x.reviewId==='125'));await f.tick();r=f.reports.at(-1);r.onSelect(r.items.find(x=>x.index===0));await historyApprove(f);await historyMenu(f,'auto');await historyApprove(f);
- const periodic=[...f.timers].filter(([id,v])=>v.n===600000);assert.equal(periodic.length,2);
- const h=periodic.at(-1)[0],old=f.readHistory().revision;
+ const periodic=[...f.timers].filter(([id,v])=>v.n===600000||v.n===300000);assert.equal(periodic.length,2);
+ const h=periodic.find(([id,v])=>v.n===300000)[0],old=f.readHistory().revision;
  f.setFault(true);f.fireId(periodic[0][0]);await f.tick();assert.equal(f.readHistory().revision,old);assert.ok(f.timers.has(h),'favorites failure must not reset history deadline');
  f.setHistory([hrow(123),hrow(125),hrow(126)]);f.fireId(h);await f.tick();
- assert.equal(f.readHistory().revision,old+1);assert.equal(f.posts.length,2);assert.equal(f.posts[1].type,'history');assert.equal(f.hQueue.get('tmdb:movie:902').state,'confirmed');assert.equal([...f.timers.values()].filter(x=>x.n===600000).length,2);
+ assert.equal(f.readHistory().revision,old+1);assert.equal(f.posts.length,2);assert.equal(f.posts[1].type,'history');assert.equal(f.hQueue.get('tmdb:movie:902').state,'confirmed');assert.equal([...f.timers.values()].filter(x=>x.n===600000||x.n===300000).length,2);
 });
 test('history waits briefly for in-flight favorites then runs without overlap',async()=>{
  const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
- const [fav,hist]=[...f.timers].filter(([id,v])=>v.n===600000).map(([id])=>id);
+ const fav=[...f.timers].find(([id,v])=>v.n===600000)[0],hist=[...f.timers].find(([id,v])=>v.n===300000)[0];
  const old=f.readHistory().revision,n=f.calls.filter(x=>x==='history').length;
  f.hangSource(true);f.fireId(fav);await f.tick();f.fireId(hist);await f.tick();
  assert.equal(f.calls.filter(x=>x==='history').length,n);assert.equal(f.readHistory().revision,old);
@@ -170,7 +173,7 @@ test('history waits briefly for in-flight favorites then runs without overlap',a
 });
 test('favorites waits when independent history is running and retries',async()=>{
  const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
- const [fav,hist]=[...f.timers].filter(([id,v])=>v.n===600000).map(([id])=>id);
+ const fav=[...f.timers].find(([id,v])=>v.n===600000)[0],hist=[...f.timers].find(([id,v])=>v.n===300000)[0];
  const n=f.calls.filter(x=>x==='source').length;
  f.hangHistory(true);f.fireId(hist);await f.tick();f.fireId(fav);await f.tick();
  assert.equal(f.calls.filter(x=>x==='source').length,n);
@@ -178,7 +181,7 @@ test('favorites waits when independent history is running and retries',async()=>
 });
 test('hidden history resumes on foreground and stop removes both timers',async()=>{
  const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
- const h=[...f.timers].filter(([id,v])=>v.n===600000).at(-1)[0],old=f.readHistory().revision;
+ const h=[...f.timers].find(([id,v])=>v.n===300000)[0],old=f.readHistory().revision;
  f.setVisibility('hidden');f.fireId(h);await f.tick();assert.equal(f.readHistory().revision,old);assert.ok([...f.timers.values()].some(x=>x.n===60000));
  f.setVisibility('visible');f.pilot.foreground();await f.tick();assert.equal(f.readHistory().revision,old+1);
  f.pilot.historyReport();assert.ok(f.reports.at(-1).items.some(x=>x.title.startsWith('Следующая проверка: ')&&!x.title.endsWith('нет')));
@@ -187,7 +190,24 @@ test('hidden history resumes on foreground and stop removes both timers',async()
 test('history failure reschedules independently and persisted journal survives startup',async()=>{
  const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
  const old=f.readHistory().revision;f.setHistoryFault(true);
- f.fireId([...f.timers].filter(([id,v])=>v.n===600000).at(-1)[0]);await f.tick();assert.equal(f.readHistory().revision,old);
+ f.fireId([...f.timers].find(([id,v])=>v.n===300000)[0]);await f.tick();assert.equal(f.readHistory().revision,old);assert.ok([...f.timers.values()].some(x=>x.n===60000));
  f.pilot.historyReport();assert.ok(f.reports.at(-1).items.some(x=>x.title.includes('history_read_failed')));
  f.pilot.stop();f.setHistoryFault(false);f.pilot.start();f.fire(1000);await f.tick();assert.equal(f.readHistory().revision,old+1);assert.equal(f.posts.length,0);
+});
+
+test('cloud source observation and local journal survive CUB outage; retry resumes without loss',async()=>{
+ const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
+ const old=f.readHistory().revision;
+ f.setCubFault(true);f.setHistory([hrow(123),hrow(125)]);await historyMenu(f,'scan');
+ assert.equal(f.readHistory().revision,old+1);assert.equal(f.readHistory().pending.length,1);
+ assert.ok(f.cloudCalls.filter(x=>x[0]==='history:snapshot').length>=2);
+ assert.ok(f.cloudCalls.some(x=>x[0]==='history:cycle'&&x[1].phase==='finish'&&x[1].code==='cub_read_failed'));
+ assert.equal(f.posts.length,0);assert.ok([...f.timers.values()].some(x=>x.n===60000));
+ f.setCubFault(false);f.fire(60000);await f.tick();
+ assert.equal(f.readHistory().revision,old+2);assert.equal(f.readHistory().pending.length,1);
+});
+test('large accounted source delta is persisted without automatic replay when auto disabled',async()=>{
+ const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
+ f.setHistory([hrow(123),...Array.from({length:25},(_,i)=>hrow(200+i))]);await historyMenu(f,'scan');
+ assert.equal(f.readHistory().rows.length,26);assert.equal(f.readHistory().pending.length,25);assert.equal(f.posts.length,0);
 });

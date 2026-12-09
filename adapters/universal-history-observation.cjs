@@ -61,7 +61,7 @@ function createHistoryObservation(){
       }
     }
     // A broad change is not a license to import the old library.
-    if(newItems.size>20)throw Error("history_delta_limit");
+    if(newItems.size>20&&snap.snapshotProof!==2)throw Error("history_delta_limit");
     for(const r of current)seen.add(r.sourceId);
     for(const [sid,r] of newItems)pending.set(sid,{...r,previousScanMs:d.scannedAt});
     if(seen.size>20000||pending.size>20000)throw Error("history_journal_limit");

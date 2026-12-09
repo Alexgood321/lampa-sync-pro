@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.39-pilot | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.2.0-pilot | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.39';
+  var VERSION = '0.2.0';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3129,7 +3129,7 @@ function selectResume(snapshot,media,approval,owner,device){
   // never treated as confirmed mappings or replayed as a bulk import.
   var universalFavorites=(function(){
     var KEY='lsp_universal_favorites_observation_v1',running=false,timer=null,last='off',lastAt=0,showWhenDone=false,startedAt=0,sourceJob=null;
-    var INTERVAL=10*60*1000,SOURCE_LIMIT=180000,CUB_LIMIT=20000,RETRY_BUSY=15000,RETRY_CONTEXT=60000;
+    var INTERVAL=10*60*1000,SOURCE_LIMIT=180000,CUB_LIMIT=20000,RETRY_BUSY=15000,RETRY_CONTEXT=60000,HISTORY_INTERVAL=300000;
     function bounded(job,ms,code){
       return new Promise(function(resolve,reject){
         var settled=false,t=setTimeout(function(){if(!settled){settled=true;reject(Error(code));}},ms);
@@ -3844,7 +3844,7 @@ function createHistoryObservation(){
       }
     }
     // A broad change is not a license to import the old library.
-    if(newItems.size>20)throw Error("history_delta_limit");
+    if(newItems.size>20&&snap.snapshotProof!==2)throw Error("history_delta_limit");
     for(const r of current)seen.add(r.sourceId);
     for(const [sid,r] of newItems)pending.set(sid,{...r,previousScanMs:d.scannedAt});
     if(seen.size>20000||pending.size>20000)throw Error("history_journal_limit");
@@ -3855,7 +3855,7 @@ function createHistoryObservation(){
 }
     /* UNIVERSAL_HISTORY_END */
     var historyCore=createHistoryObservation(),HKEY='lsp_universal_history_observation_v1',historyBusy=false,historyJob=null,historyStatus='off',historyServer=null,historyEligible=null,historyCtx=null,historyAt=0,historyDetailed=null,historyDiagnostics=null,historyProof=null,historyMatchReasons=Object.create(null);
-    var historyTimer=null,historyNextAt=0,historyAttemptAt=0,historyScheduleState='off',historyRequested=false,historyStopped=false;
+    var historyTimer=null,historyNextAt=0,historyAttemptAt=0,historyScheduleState='off',historyRequested=false,historyStopped=false,historyFailures=0,historyHealth=null,historyReview=Object.create(null);
     function hRead(){var raw=win.localStorage.getItem(HKEY);return raw===null?null:historyCore.validate(JSON.parse(raw));}
     function hSave(d){historyCore.validate(d);var raw=JSON.stringify(d);if(raw.length>4000000)throw Error('history_journal_limit');win.localStorage.setItem(HKEY,raw);if(win.localStorage.getItem(HKEY)!==raw)throw Error('history_journal_write');}
     function hContext(c){
@@ -3913,7 +3913,7 @@ function createHistoryObservation(){
       var requested=historyRequested;
       historyRequested=false;hClearTimer();
       historyAttemptAt=Date.now();historyScheduleState='running';
-      hCycle(c,null,requested);
+      hCycle(c,null,requested).catch(function(e){historyBusy=false;historyStatus=errorCode(e);hSchedule(RETRY_CONTEXT,'retry_error');});
     }
     function hForeground(){
       if(!hConfigured()){hCancel();return;}
@@ -3930,6 +3930,18 @@ function createHistoryObservation(){
       return hContext(c)&&historyEligible&&historyEligible[id]===true&&historyCtx&&same(historyCtx)&&Date.now()-historyAt<15*60*1000;
     }
     function hCloud(c,a,d){return cloud(c,a,d,true);}
+    async function hTelemetry(c,phase,code){
+      if(!hContext(c))return;
+      try{await hCloud(c,'cycle',{phase:phase,code:code});}catch(ignore){}
+    }
+    async function hHealth(c){
+      if(!hContext(c))return;
+      try{var r=await hCloud(c,'health');if(r.status==='health')historyHealth=r;}catch(ignore){}
+    }
+    async function hFeedback(c,id,code){
+      if(!hValid(c,id))return;
+      try{await hCloud(c,'candidate_feedback',{source_id:id,reason:/^[a-z_]{1,60}$/.test(code)?code:'mapping_error'});}catch(ignore){}
+    }
     async function hSeed(c,raw){
       var r=await hCloud(c,'seed',snapshotSeed(raw,'history'));if(r.status!=='seeded')throw Error('history_'+r.status);
     }
@@ -3972,15 +3984,20 @@ function createHistoryObservation(){
     async function hDrain(c){
       var jobs=await hCloud(c,'work');
       if(jobs.status!=='work'||!Array.isArray(jobs.items))throw Error('history_work_failed');
-      for(var n=0;n<Math.min(3,jobs.items.length);n++){
+      var processed=0;
+      for(var n=0;n<Math.min(100,jobs.items.length)&&processed<3;n++){
+        try{
         var j=jobs.items[n],m=j&&typeof j.media_key==='string'&&j.media_key.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
-        if(!m||!hValid(c,j.source_id))continue;
+        if(!m||!hContext(c))continue;
         if(j.state==='uncertain'||j.state==='attempted'){
+          processed++;
           var old=await freshCub(c),r=cubReader.targetReadback(old,j.media_key,'history');
           if(j.state==='attempted')await hCloud(c,'expire',{media:j.media_key});
           if(r.state==='present')await hCloud(c,'reconcile',{media:j.media_key,revision:r.version,observation:'present'});
           continue;
         }
+        if(!hValid(c,j.source_id))continue;
+        processed++;
         var card=canon(await tmdb(c,m[1]+'/'+m[2]+'?append_to_response=external_ids'),m[1]);
         if(!card||card.media!==j.media_key||!hValid(c,j.source_id))continue;
         function current(){return hValid(c,j.source_id)?{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile,sessionEpoch:'same_live_context'}:null;}
@@ -3991,6 +4008,7 @@ function createHistoryObservation(){
           cub:{dump:function(){if(!current())throw Error('scope_changed');return freshCub(c);},add:function(payload){if(!current())throw Error('scope_changed');return bounded(L.Account.Api.load('bookmarks/add',{},payload),10000,'cub_post_timeout');}}});
         historyStatus=result.status;
         if(result.status==='confirmed'&&same(c)&&L.Account.Bookmarks&&typeof L.Account.Bookmarks.update==='function')try{L.Account.Bookmarks.update();}catch(ignore){}
+        }catch(e){historyStatus=errorCode(e);}
       }
       await hServer(c);
     }
@@ -4008,7 +4026,9 @@ function createHistoryObservation(){
       if(historyBusy||historyJob||!hContext(c)||!c.adapter.history||!c.adapter.historyEvidence)return;
       historyBusy=true;historyStatus='scanning';historyEligible=null;historyCtx=null;historyDetailed=null;historyDiagnostics=null;historyProof=null;
       if(show)note('Universal Sync: читаем историю HDRezka');
+      var cycleResult='ok';
       try{
+        await hTelemetry(c,'start','scanning');
         var d=hRead(),job=Promise.resolve().then(function(){return c.adapter.history();});
         historyJob=job;
         function release(){if(historyJob===job)historyJob=null;}
@@ -4020,9 +4040,6 @@ function createHistoryObservation(){
           var reasons={};['missing_link','invalid_url','missing_title'].forEach(function(k){var n=diag.reasons&&diag.reasons[k];if(Number.isSafeInteger(n)&&n>0)reasons[k]=n;});
           if(Object.keys(reasons).reduce(function(n,k){return n+reasons[k];},0)===diag.skippedRows)historyDiagnostics={rawRows:diag.rawRows,acceptedRows:diag.acceptedRows,skippedRows:diag.skippedRows,reasons:reasons};
         }
-        var fresh=await freshCub(c);
-        await hSeed(c,fresh);
-        var server=await hServer(c);
         var current=hRead();if(!hContext(c)||!current||current.revision!==d.revision)throw Error('history_journal_changed');
         var next=historyCore.advance(d,snap,Date.now());
         // Cloud observations use a separate ledger; no synthetic watch_state.
@@ -4036,29 +4053,45 @@ function createHistoryObservation(){
           // If local journal was lost or previously saw the card, the cloud
           // can recover an unconsumed eligible observation without replay.
           var existing=Object.create(null);next.pending.forEach(function(r){existing[r.sourceId]=true;});
-          if(proof.safe)proof.eligible.forEach(function(id){
-            if(existing[id])return;
-            var r=next.rows.find(function(x){return x.sourceId===id;});
-            if(r&&d.scannedAt>0){next.pending.push(Object.assign({},r,{previousScanMs:d.scannedAt}));existing[id]=true;}
+          historyReview=Object.create(null);
+          var recover=Array.isArray(proof.candidates)?proof.candidates:proof.eligible.map(function(id){return {source_id:id,previous_scan_ms:d.scannedAt};});
+          if(Array.isArray(proof.review)&&proof.review.length<=300)proof.review.forEach(function(x){
+            if(x&&typeof x.source_id==='string'&&/^[1-9]\d{0,11}$/.test(x.source_id)&&/^[a-z_]{1,60}$/.test(x.review_reason||'')){
+              historyReview[x.source_id]=x.review_reason;recover.push(x);
+            }
+          });
+          recover.forEach(function(x){
+            if(!x||existing[x.source_id]||!Number.isSafeInteger(x.previous_scan_ms)||x.previous_scan_ms<1||x.previous_scan_ms>next.scannedAt)return;
+            var r=next.rows.find(function(y){return y.sourceId===x.source_id;});
+            if(r){next.pending.push(Object.assign({},r,{previousScanMs:x.previous_scan_ms}));existing[x.source_id]=true;}
           });
         }
         hSave(next);historyStatus=historyDiagnostics&&historyDiagnostics.skippedRows?'history_observation_partial':d.revision?'history_observation_ok':'history_baseline_ok';
         historyEligible=Object.create(null);next.rows.forEach(function(r){historyEligible[r.sourceId]=true;});historyCtx=c;historyAt=Date.now();
-        await hDetailed(c);
+        // Source observations survive a destination outage. Only delivery is
+        // gated by CUB connectivity and fresh readback.
+        var fresh=await freshCub(c);
+        await hSeed(c,fresh);
+        var server=await hServer(c);
         var safe=historyProof?historyProof.safe:!!(historyDiagnostics&&historyDiagnostics.skippedRows===0);
         if(server.auto===true&&server.pilot===true&&safe){
           var candidates=next.pending.filter(function(x){return hValid(c,x.sourceId)&&(historyProof?historyProof.eligible.indexOf(x.sourceId)>=0:historyCore.canAuto(x,Date.now()))&&next.rows.some(function(r){return historyProof?r.sourceId===x.sourceId:r.rowId===x.rowId&&r.sourceDateMs===x.sourceDateMs;});}).slice(0,2);
           if(historyProof)candidates=candidates.map(function(x){var r=next.rows.find(function(y){return y.sourceId===x.sourceId&&y.rowId===x.rowId;})||next.rows.find(function(y){return y.sourceId===x.sourceId;});return Object.assign({},r,{previousScanMs:x.previousScanMs});});
           for(var i=0;i<candidates.length;i++){
-            try{var match=await hMatch(c,candidates[i],false);if(match.match)await hEnqueue(c,candidates[i],match,historyProof?'auto_delta':'auto');else {historyMatchReasons[candidates[i].sourceId]=match.reason||(match.conflict?'mapping_conflict':'corroboration_missing');historyStatus='history_review_required';}}
-            catch(e){historyMatchReasons[candidates[i].sourceId]=errorCode(e);historyStatus=errorCode(e);}
+            try{var match=await hMatch(c,candidates[i],false);if(match.match)await hEnqueue(c,candidates[i],match,historyProof?'auto_delta':'auto');else {historyMatchReasons[candidates[i].sourceId]=match.reason||(match.conflict?'mapping_conflict':'corroboration_missing');historyStatus='history_review_required';await hFeedback(c,candidates[i].sourceId,historyMatchReasons[candidates[i].sourceId]);}}
+            catch(e){historyMatchReasons[candidates[i].sourceId]=errorCode(e);historyStatus=errorCode(e);await hFeedback(c,candidates[i].sourceId,errorCode(e));}
           }
         }
         if(safe)await hDrain(c);
-      }catch(e){historyStatus=errorCode(e);historyEligible=null;historyCtx=null;}
+        if(show)await hDetailed(c);
+        historyFailures=0;
+      }catch(e){historyStatus=errorCode(e);cycleResult=historyStatus;historyFailures=Math.min(historyFailures+1,10);historyEligible=null;historyCtx=null;}
       finally{
+        await hTelemetry(c,'finish',cycleResult);
+        await hHealth(c);
         historyBusy=false;
-        hSchedule(historyRequested?RETRY_BUSY:INTERVAL,historyRequested?'waiting_busy':'scheduled');
+        var delay=historyRequested?RETRY_BUSY:historyFailures?Math.min(600000,60000*Math.pow(2,Math.min(historyFailures-1,4))):HISTORY_INTERVAL;
+        hSchedule(delay,historyRequested?'waiting_busy':historyFailures?'retry_error':'scheduled');
         if(show&&!STOPPED)hReport();
       }
     }
@@ -4128,7 +4161,7 @@ function createHistoryObservation(){
       }});
     }
     function matchReason(code){
-      var labels={source_identity_missing:'нет подтверждённых метаданных HD',imdb_conflict:'конфликт IMDb ID',external_id_not_verified:'IMDb ID не подтверждён TMDB',source_type_year_missing:'не определён тип или год',source_title_missing:'нет оригинального названия',search_limit:'слишком много вариантов названия',search_pagination_unverified:'не подтверждена полнота поиска',search_duplicate_or_invalid_id:'некорректные ID поиска',search_incomplete:'неполный поиск TMDB',multiple_exact_matches:'несколько точных совпадений',original_not_found:'оригинальное название не найдено',details_disagree:'детали TMDB не совпали',director_conflict:'конфликт режиссёров',runtime_conflict:'конфликт продолжительности',corroboration_missing:'недостаточно независимых признаков',mapping_conflict:'конфликт сохранённого соответствия',scope_changed:'сверка устарела',tmdb_failed:'ошибка TMDB',tmdb_timeout:'тайм-аут TMDB'};
+      var labels={large_delta:'большой пакет, нужна проверка',long_gap:'долгий перерыв, нужна проверка',unsafe_observation:'неподтверждённое наблюдение',date_unverified:'неподтверждённая дата',mapping_review:'требуется ручная проверка',source_identity_missing:'нет подтверждённых метаданных HD',imdb_conflict:'конфликт IMDb ID',external_id_not_verified:'IMDb ID не подтверждён TMDB',source_type_year_missing:'не определён тип или год',source_title_missing:'нет оригинального названия',search_limit:'слишком много вариантов названия',search_pagination_unverified:'не подтверждена полнота поиска',search_duplicate_or_invalid_id:'некорректные ID поиска',search_incomplete:'неполный поиск TMDB',multiple_exact_matches:'несколько точных совпадений',original_not_found:'оригинальное название не найдено',details_disagree:'детали TMDB не совпали',director_conflict:'конфликт режиссёров',runtime_conflict:'конфликт продолжительности',corroboration_missing:'недостаточно независимых признаков',mapping_conflict:'конфликт сохранённого соответствия',scope_changed:'сверка устарела',tmdb_failed:'ошибка TMDB',tmdb_timeout:'тайм-аут TMDB'};
       return labels[code]||code||'';
     }
     function hReport(){
@@ -4139,11 +4172,11 @@ function createHistoryObservation(){
         {title:'Проверить историю сейчас',action:'scan'},
         {title:'Автоматическая обычная история: '+(historyServer&&historyServer.auto?'включена':'выключена'),action:'auto'},
         {title:'Статус: '+(historyStatus==='off'&&d&&d.enabled?'сверка после запуска ещё не завершена':historyStatus)},
-        {title:'Планировщик истории: '+({off:'выключен',startup:'запуск',scheduled:'активен',running:'сверка выполняется',waiting_busy:'ожидает освобождения источника',waiting_context:'ожидает подключения',hidden:'приложение неактивно'}[historyScheduleState]||historyScheduleState)},
+        {title:'Планировщик истории: '+({off:'выключен',startup:'запуск',scheduled:'активен',running:'сверка выполняется',waiting_busy:'ожидает освобождения источника',waiting_context:'ожидает подключения',hidden:'приложение неактивно',retry_error:'повтор после ошибки'}[historyScheduleState]||historyScheduleState)},
         {title:'Последняя попытка: '+hTime(historyAttemptAt)},
         {title:'Последняя успешная сверка: '+hTime(d&&d.scannedAt)},
         {title:'Следующая проверка: '+hTime(historyNextAt)},
-        {title:'Интервал истории: 10 мин после завершения; при занятости повтор через 15 сек.'},
+        {title:'Интервал истории: 5 мин; занятость 15 сек.; ошибка 1–10 мин.'},
         {title:'Базовая сверка: '+(d&&d.revision?'создана, без импорта':'не выполнена')},
         {title:'Записей «Досмотреть»: '+(d?d.rows.length:0)+' (не полный журнал)'},
         {title:'Записей с сезоном и серией: '+(d?d.rows.filter(function(x){return x.season!==null;}).length:0)},
@@ -4158,10 +4191,11 @@ function createHistoryObservation(){
         Object.keys(labels).forEach(function(k){if(historyDiagnostics.reasons[k])rows.push({title:labels[k]+': '+historyDiagnostics.reasons[k]});});
         if(historyDiagnostics.skippedRows)rows.push({title:historyProof&&historyProof.safe?(historyProof.isolated?'Одна стабильная строка без HD ID изолирована; остальные записи разрешены.':'Проблемные строки изолированы по HD ID; остальные записи разрешены.'):'Неполное наблюдение: автоматическая доставка приостановлена; отдельная ручная проверка доступна.'});
       }
-      if(historyProof){rows.push({title:'Облачная сверка: '+historyProof.scan_no+' · '+(historyProof.safe?(historyProof.isolated?'стабильная изоляция':'идентификаторы учтены'):'требуется стабильная сверка')});rows.push({title:'Кандидатов по изменению списка: '+historyProof.eligible.length});rows.push({title:'Сезоны/серии сохранены отдельно; точное время просмотра не подменяется.'});}
+      if(historyHealth){rows.push({title:'Облачный watchdog: '+({healthy:'в норме',overdue:'пропущен срок',paused:'пауза',no_baseline:'нет базовой сверки',unknown:'ожидание'}[historyHealth.watchdog]||historyHealth.watchdog)});rows.push({title:'Ошибок подряд: '+(historyHealth.failures||0)});}
+      if(historyProof){if(historyProof.burst||historyProof.gap)rows.push({title:'Большой пакет / долгий простой: новые карточки сохранены для проверки, без автоимпорта'});rows.push({title:'Облачная сверка: '+historyProof.scan_no+' · '+(historyProof.safe?(historyProof.isolated?'стабильная изоляция':'идентификаторы учтены'):'требуется стабильная сверка')});rows.push({title:'Кандидатов по изменению списка: '+historyProof.eligible.length});rows.push({title:'Сезоны/серии сохранены отдельно; точное время просмотра не подменяется.'});}
       if(historyServer&&historyServer.counts)['pending','leased','attempted','uncertain','confirmed','suppressed'].forEach(function(k){var n=historyServer.counts[k];if(Number.isSafeInteger(n))rows.push({title:'Очередь истории '+k+': '+n});});
       if(d){
-        d.pending.slice(0,20).forEach(function(x){rows.push({title:'Добавить: '+x.title+(x.season!==null?' · S'+x.season+' E'+x.episode:'')+' · '+(x.dateLabel||'дата не подтверждена'),subtitle:matchReason(historyMatchReasons[x.sourceId]),reviewId:x.sourceId});});
+        d.pending.slice(0,20).forEach(function(x){rows.push({title:'Добавить: '+x.title+(x.season!==null?' · S'+x.season+' E'+x.episode:'')+' · '+(x.dateLabel||'дата не подтверждена'),subtitle:matchReason(historyMatchReasons[x.sourceId]||historyReview[x.sourceId]),reviewId:x.sourceId});});
         d.changes.slice(0,10).forEach(function(x){rows.push({title:'Изменение: '+x.title+(x.season!==null?' · S'+x.season+' E'+x.episode:'')+' · '+(x.dateLabel||'')});});
         d.rows.filter(function(x){return x.dateLabel;}).slice(0,3).forEach(function(x){rows.push({title:'Формат даты HD: '+x.dateLabel});});
       }
