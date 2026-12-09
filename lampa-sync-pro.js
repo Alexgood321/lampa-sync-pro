@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.2.1';
+  var VERSION = '0.2.2';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3413,7 +3413,7 @@ function createExecutor(readback){
    }
    async function observe(){
      if(!same())throw Error("scope_changed");
-     let raw;try{raw=await cub.dump();}catch(_){if(!same())throw Error("scope_changed");return {state:"unknown"};}
+     let raw;try{raw=await cub.dump();}catch(e){if(!same())throw Error("scope_changed");return {state:"unknown",reason:e&&e.message==="cub_read_timeout"?"readback_timeout":"readback_dump_failed"};}
      if(!same())throw Error("scope_changed");
      return readback(raw,media,group);
    }
@@ -3424,7 +3424,15 @@ function createExecutor(readback){
      if(!Number.isSafeInteger(claim.fence)||claim.fence<1)return result("queue_unknown");
      fence=claim.fence;
      const before=await observe();
-     if(!["present","absent"].includes(before.state)||!validRevision(before.version))return result("readback_blocked");
+     if(!["present","absent"].includes(before.state)||!validRevision(before.version)){
+       const reason=before.state==="conflict"?"readback_conflict":before.reason||
+         (["present","absent"].includes(before.state)?"readback_revision_invalid":"readback_unknown");
+       let deferred=false;
+       if(group==="history"){
+         try{const r=await step("defer",{observation:reason});deferred=r.status==="deferred";}catch(_){if(!same())throw Error("scope_changed");}
+       }
+       return {...result("readback_blocked"),reason,deferred};
+     }
      if(before.state==="present"){
        const receipt=await step("observe",{revision:before.version,observation:"present"});
        return result(receipt.status==="confirmed"&&receipt.fence===fence?"confirmed":"unconfirmed");
@@ -4035,7 +4043,7 @@ function createHistoryObservation(){
     async function hDrain(c){
       var jobs=await hCloud(c,'work');
       if(jobs.status!=='work'||!Array.isArray(jobs.items))throw Error('history_work_failed');
-      var processed=0,rotate=[];
+      var processed=0,rotate=[],blocked=false;
       for(var n=0;n<Math.min(100,jobs.items.length)&&processed<3;n++){
         try{
         var j=jobs.items[n],m=j&&typeof j.media_key==='string'&&j.media_key.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
@@ -4057,12 +4065,15 @@ function createHistoryObservation(){
           queue:async function(a){if(!current())throw Error('scope_changed');var q=await hCloud(c,a.action,{media:a.media,fence:a.fence,revision:a.revision,observation:a.observation});
             if(a.action==='arm'&&q.status==='attempted'&&(!q.lease_until||Date.parse(q.lease_until)-Date.now()<10000))throw Error('lease_expired');return q;},
           cub:{dump:function(){if(!current())throw Error('scope_changed');return freshCub(c);},add:function(payload){if(!current())throw Error('scope_changed');return bounded(L.Account.Api.load('bookmarks/add',{},payload),10000,'cub_post_timeout');}}});
-        historyStatus=result.status;
+        historyStatus=result.reason||result.status;
+        if(result.status==='readback_blocked'){blocked=true;if(!result.deferred)rotate.push(j.media_key);}
+        else if(['unconfirmed','uncertain','arm_unconfirmed','queue_unknown','alias_busy'].includes(result.status)){blocked=true;rotate.push(j.media_key);}
         if(result.status==='confirmed'&&same(c)&&L.Account.Bookmarks&&typeof L.Account.Bookmarks.update==='function')try{L.Account.Bookmarks.update();}catch(ignore){}
-        }catch(e){historyStatus=errorCode(e);if(j&&typeof j.media_key==='string')rotate.push(j.media_key);}
+        }catch(e){blocked=true;historyStatus=errorCode(e);if(j&&typeof j.media_key==='string')rotate.push(j.media_key);}
       }
       if(rotate.length&&hContext(c))try{await hCloud(c,'work_feedback',{keys:rotate});}catch(ignore){}
       await hServer(c);
+      return blocked?'delivery_blocked':'ok';
     }
     async function hDetailed(c){
       try{
@@ -4138,7 +4149,7 @@ function createHistoryObservation(){
           }
         }
         if(safe&&historyProof)await hImportBatch(c,next);
-        if(safe)await hDrain(c);
+        if(safe)cycleResult=await hDrain(c);
         if(historyProof)await hImport(c,'import_status');
         if(show)await hDetailed(c);
         historyFailures=0;
@@ -4248,7 +4259,7 @@ function createHistoryObservation(){
         Object.keys(labels).forEach(function(k){if(historyDiagnostics.reasons[k])rows.push({title:labels[k]+': '+historyDiagnostics.reasons[k]});});
         if(historyDiagnostics.skippedRows)rows.push({title:historyProof&&historyProof.safe?(historyProof.isolated?'Одна стабильная строка без HD ID изолирована; остальные записи разрешены.':'Проблемные строки изолированы по HD ID; остальные записи разрешены.'):'Неполное наблюдение: автоматическая доставка приостановлена; отдельная ручная проверка доступна.'});
       }
-      if(historyHealth){rows.push({title:'Последняя облачная сверка: '+hTime(historyHealth.last_scan)});rows.push({title:'Облачный watchdog: '+({healthy:'в норме',overdue:'пропущен срок',paused:'пауза',no_baseline:'нет базовой сверки',unknown:'ожидание'}[historyHealth.watchdog]||historyHealth.watchdog)});rows.push({title:'Ошибок подряд: '+(historyHealth.failures||0)});if(Number.isSafeInteger(historyHealth.waiting_mapping))rows.push({title:'Облачные кандидаты: '+historyHealth.waiting_mapping});if(Number.isSafeInteger(historyHealth.review_pending))rows.push({title:'Облачные записи для проверки: '+historyHealth.review_pending});}
+      if(historyHealth){rows.push({title:'Последняя облачная сверка: '+hTime(historyHealth.last_scan)});rows.push({title:'Облачный watchdog: '+({healthy:'в норме',delivery_stalled:'доставка CUB задерживается',overdue:'пропущен срок',paused:'пауза',no_baseline:'нет базовой сверки',unknown:'ожидание'}[historyHealth.watchdog]||historyHealth.watchdog)});rows.push({title:'Ошибок подряд: '+(historyHealth.failures||0)});if(Number.isSafeInteger(historyHealth.waiting_mapping))rows.push({title:'Облачные кандидаты: '+historyHealth.waiting_mapping});if(Number.isSafeInteger(historyHealth.review_pending))rows.push({title:'Облачные записи для проверки: '+historyHealth.review_pending});if(Number.isSafeInteger(historyHealth.delivery_deferred))rows.push({title:'Доставка CUB: отложено '+historyHealth.delivery_deferred+' · очередь '+historyHealth.delivery_waiting});if(historyHealth.delivery_reasons)rows.push({title:'Причины отсрочки CUB: '+Object.keys(historyHealth.delivery_reasons).map(function(k){return k+': '+historyHealth.delivery_reasons[k];}).join(', ')});}
       if(historyProof){if(historyProof.burst||historyProof.gap)rows.push({title:'Большой пакет / долгий простой: новые карточки сохранены для проверки, без автоимпорта'});rows.push({title:'Облачная сверка: '+historyProof.scan_no+' · '+(historyProof.safe?(historyProof.isolated?'стабильная изоляция':'идентификаторы учтены'):'требуется стабильная сверка')});rows.push({title:'Кандидатов по изменению списка: '+historyProof.eligible.length});rows.push({title:'Сезоны/серии сохранены отдельно; точное время просмотра не подменяется.'});}
       var job=c&&hImportCurrent(c);
       if(job){
