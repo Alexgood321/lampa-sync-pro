@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.2.4';
+  var VERSION = '0.2.5';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -4011,7 +4011,7 @@ function createHistoryObservation(){
         return;
       }
       if(show)historyRequested=true;
-      if(running||deliveryBusy||historyBusy||sourceJob||historyJob){
+      if(kpBusy||running||deliveryBusy||historyBusy||sourceJob||historyJob){
         hSchedule(RETRY_BUSY,'waiting_busy');
         if(show)note('Universal Sync: проверка истории поставлена в очередь');
         return;
@@ -4456,7 +4456,7 @@ function createHistoryObservation(){
         if(show){showWhenDone=true;note('Universal Sync: сверка уже выполняется.');report();}
         return;
       }
-      if(deliveryBusy||historyBusy||historyJob){if(show)note('Universal Sync: доставка или история уже выполняется');schedule(RETRY_BUSY);return;}
+      if(kpBusy||deliveryBusy||historyBusy||historyJob){if(show)note('Universal Sync: доставка или история уже выполняется');schedule(RETRY_BUSY);return;}
       clearTimer();
       var d,c;
       showWhenDone=!!show;
@@ -4532,16 +4532,211 @@ function createHistoryObservation(){
         schedule();
       }
     }
+function createKinoImportPlan(){
+ function fail(code){throw Error(code);}
+ function plan(scan){
+   if(!scan||scan.status!=='observed'||scan.accountStableDuringRead!==true||!Array.isArray(scan.memberships)||!Array.isArray(scan.history))fail('snapshot_unverified');
+   var rows=new Map(),types=new Map();
+   function add(x,g,last){
+     if(!x||! /^[1-9]\d{0,11}$/.test(x.sourceId||'')||! /^[a-zA-Z0-9_-]{1,40}$/.test(x.providerType||''))fail('source_identity_missing');
+     if(types.has(x.sourceId)&&types.get(x.sourceId)!==x.providerType)fail('source_type_conflict');
+     types.set(x.sourceId,x.providerType);
+     var k=g+':'+x.sourceId,old=rows.get(k);
+     if(!old||last>old.last_seen)rows.set(k,{source_id:x.sourceId,target_group:g,provider_type:x.providerType,last_seen:last});
+   }
+   scan.memberships.forEach(function(x){add(x,'book',null);});
+   scan.history.forEach(function(x){
+     if(x.deleted===true)return;
+     if(x.deleted!==false||!Number.isSafeInteger(x.lastSeen)||x.lastSeen<1)fail('history_unverified');
+     add(x,'history',x.lastSeen);
+   });
+   if(rows.size>6000)fail('scan_limit');
+   return Array.from(rows.values()).sort(function(a,b){return a.target_group.localeCompare(b.target_group)||((a.last_seen||0)-(b.last_seen||0))||a.source_id.localeCompare(b.source_id);});
+ }
+ function kind(t){
+   return ['movie','film','documovie','animation','short'].includes(t)?'movie':['serial','tv','series','docuserial','tvshow'].includes(t)?'tv':'';
+ }
+ function imdb(x){
+   var s=String(x==null?'':x).replace(/^tt/i,'');
+   if(!/^\d{1,12}$/.test(s)||Number(s)<1)return '';
+   return 'tt'+String(Number(s)).padStart(7,'0');
+ }
+ function proof(item,detail,found,full){
+   var k=kind(item.provider_type),ext=detail&&imdb(detail.imdb);
+   if(!k||!detail||String(detail.id)!==item.source_id||detail.type!==item.provider_type||!ext||! /^(19|20)\d{2}$/.test(String(detail.year||'')))return null;
+   if(!found||!Array.isArray(found.movie_results)||!Array.isArray(found.tv_results))return null;
+   var candidates=found.movie_results.map(function(c){return {kind:'movie',card:c};}).concat(found.tv_results.map(function(c){return {kind:'tv',card:c};}));
+   if(candidates.length!==1||candidates[0].kind!==k||!full||String(full.id)!==String(candidates[0].card.id)||! /^[1-9]\d{0,11}$/.test(String(full.id))||
+     (full.media_type&&full.media_type!==k)||imdb(full.external_ids&&full.external_ids.imdb_id)!==ext||
+     String(full[k==='tv'?'first_air_date':'release_date']||'').slice(0,4)!==String(detail.year))return null;
+   return {media:'tmdb:'+k+':'+full.id,external_id:ext,kind:k,card:Object.assign({},full,{source:'tmdb'})};
+ }
+ return Object.freeze({plan:plan,kind:kind,imdb:imdb,proof:proof});
+}
+    /* KINOPUB_IMPORT_BEGIN */
+    var kpPlan=createKinoImportPlan(),kpBusy=false,kpScanning=false,kpTimer=null,kpLast='off',kpEnabledKey='lsp_kp_import_v1_enabled';
+    function kpEnabled(){try{return win.localStorage.getItem(kpEnabledKey)==='1';}catch(ignore){return false;}}
+    function kpEnable(on){try{if(on)win.localStorage.setItem(kpEnabledKey,'1');else win.localStorage.removeItem(kpEnabledKey);}catch(ignore){}}
+    function kpCancel(){if(kpTimer!==null)clearTimeout(kpTimer);kpTimer=null;}
+    function kpSchedule(delay){kpCancel();if(!STOPPED&&kpEnabled())kpTimer=setTimeout(function(){kpTimer=null;kpRun();},delay||45000);}
+    function kpContext(){
+      var a=win.LampaKinoPubImport,p=L.Account&&L.Account.Permit;
+      if(STOPPED||!state.auth||!validUUID(state.userId)||!validUUID(state.deviceId)||!a||a.version!==1||
+          !p||!p.sync||!p.user||!p.profile||!p.token||!L.Account.Api||typeof L.Account.Api.load!=='function')return null;
+      var r=a.context(),uid=String(p.user.id||''),profile=String(p.profile.id==null?'':p.profile.id);
+      if(!r||typeof r.scope!=='string'||!r.scope||r.scope.length>1024||typeof r.session!=='string'||
+         !/^[A-Za-z0-9_-]{1,60}$/.test(uid)||! /^[A-Za-z0-9_-]{1,60}$/.test(profile))return null;
+      return {owner:state.userId,device:state.deviceId,cubUser:uid,cubProfile:profile,session:p.token,sourceScope:r.scope,sourceSession:r.session,adapter:a};
+    }
+    function kpSame(c){var n=kpContext();return !!n&&['owner','device','cubUser','cubProfile','session','sourceScope','sourceSession','adapter'].every(function(k){return n[k]===c[k];});}
+    async function kpOpen(){
+      var a=win.LampaKinoPubImport;
+      if(!a||a.version!==1||typeof a.open!=='function')throw Error('kinopub_update_required');
+      var owner=state.userId,device=state.deviceId;
+      await bounded(a.open(),24000,'kinopub_timeout');
+      var c=kpContext();if(!c||owner!==c.owner||device!==c.device)throw Error('scope_changed');return c;
+    }
+    function kpRpc(c,action,data){
+      if(!kpSame(c))return Promise.reject(Error('scope_changed'));
+      return bounded(new Promise(function(resolve,reject){
+        token(function(err,jwt){
+          if(err||!jwt||!kpSame(c))return reject(Error('cloud_auth'));
+          request('POST','/rest/v1/rpc/lsp_kp_import_v1',{p_action:action,p_device:c.device,p_cub_user:c.cubUser,p_cub_profile:c.cubProfile,p_source:c.sourceScope,p_data:data||{}},jwt,function(e,r){
+            if(!kpSame(c))return reject(Error('scope_changed'));
+            if(e||!r||typeof r.status!=='string')return reject(Error('cloud_rpc_failed'));resolve(r);
+          });
+        });
+      }),18000,'cloud_timeout');
+    }
+    async function kpGet(c,path,params){if(!kpSame(c))throw Error('scope_changed');var r=await bounded(c.adapter.get(path,params||{}),24000,'kinopub_timeout');if(!kpSame(c))throw Error('scope_changed');return r;}
+    async function kpDump(c){
+      if(!kpSame(c))throw Error('scope_changed');
+      var r=await bounded(L.Account.Api.load('bookmarks/dump',{dataType:'text'}),CUB_LIMIT,'cub_read_timeout');
+      if(!kpSame(c))throw Error('scope_changed');return r;
+    }
+    async function kpTMDB(c,path){
+      var r=await episodeTmdb(path);if(!kpSame(c))throw Error('scope_changed');if(!r)throw Error('tmdb_failed');return r;
+    }
+    function kpItemData(j,extra){return Object.assign({source_id:j.source_id,group:j.target_group,media:j.media_key},extra||{});}
+    async function kpFeedback(c,j,code){
+      code=/^[a-z_]{1,60}$/.test(code||'')?code:'request_failed';
+      await kpRpc(c,'feedback',kpItemData(j,{reason:code}));kpLast=code;
+    }
+    async function kpProcess(c,j){
+      if(!j||! /^[1-9]\d{0,11}$/.test(j.source_id||'')||!['book','history'].includes(j.target_group))throw Error('invalid_work');
+      if(j.state==='mapping'){
+        var detail=await kpGet(c,'items/'+j.source_id),it=detail&&detail.item,kind=kpPlan.kind(j.provider_type),ext=it&&kpPlan.imdb(it.imdb);
+        if(Number(detail&&detail.status)!==200||!it||String(it.id)!==j.source_id||it.type!==j.provider_type)return kpFeedback(c,j,'mapping_conflict');
+        if(!kind)return kpFeedback(c,j,'unsupported_type');
+        if(!ext)return kpFeedback(c,j,'mapping_missing');
+        var f=await kpTMDB(c,'find/'+ext+'?external_source=imdb_id');
+        var list=kind==='tv'?f.tv_results:f.movie_results,other=kind==='tv'?f.movie_results:f.tv_results;
+        if(!Array.isArray(list)||!Array.isArray(other)||list.length!==1||other.length||! /^[1-9]\d{0,11}$/.test(String(list[0].id)))return kpFeedback(c,j,'mapping_missing');
+        var full=await kpTMDB(c,kind+'/'+list[0].id+'?append_to_response=external_ids'),proof=kpPlan.proof(j,it,f,full);
+        if(!proof||!cubExecutor.sanitize(proof.card,proof.media))return kpFeedback(c,j,'mapping_conflict');
+        var m=await kpRpc(c,'map',kpItemData(j,{media:proof.media,external_id:proof.external_id}));
+        if(m.status!=='mapped')return kpFeedback(c,j,m.status);kpLast='mapped';return;
+      }
+      var parts=String(j.media_key||'').match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
+      if(!parts)return kpFeedback(c,j,'mapping_conflict');
+      var fullCard=await kpTMDB(c,parts[1]+'/'+parts[2]+'?append_to_response=external_ids'),card=cubExecutor.sanitize(Object.assign({},fullCard,{source:'tmdb'}),j.media_key);
+      if(!card||kpPlan.imdb(fullCard.external_ids&&fullCard.external_ids.imdb_id)!==j.external_id)return kpFeedback(c,j,'mapping_conflict');
+      var raw=await kpDump(c),before=cubReader.targetReadback(raw,j.media_key,j.target_group,card);
+      if(before.state==='present'&&Number.isSafeInteger(before.version)){
+        var seen=await kpRpc(c,'present',kpItemData(j,{revision:before.version,observation:'present'}));kpLast=seen.status;
+        if(seen.status==='uncertain')await kpFeedback(c,j,'readback_required');return;
+      }
+      if(j.state==='uncertain'){await kpFeedback(c,j,'readback_required');return;}
+      if(before.state!=='absent'||!Number.isSafeInteger(before.version))return kpFeedback(c,j,before.state==='conflict'?'readback_conflict':'readback_unknown');
+      function current(){return kpEnabled()&&kpSame(c)?{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile,sessionEpoch:c.sourceSession}:null;}
+      var result=await cubExecutor.deliver({enabled:true,capabilityVerified:true,legacyHistoryVerified:true,group:j.target_group,media:j.media_key,card:card,worker:c.device,
+        binding:{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile},context:current,
+        queue:function(a){if(!current())throw Error('scope_changed');return kpRpc(c,a.action,kpItemData(j,{fence:a.fence,revision:a.revision,observation:a.observation}));},
+        cub:{dump:function(){if(!current())throw Error('scope_changed');return kpDump(c);},
+          add:function(payload){if(!current())throw Error('scope_changed');return bounded(L.Account.Api.load('bookmarks/add',{},payload),10000,'cub_post_timeout');}}});
+      kpLast=result.status;
+      if(result.status==='confirmed'&&kpSame(c)&&L.Account.Bookmarks&&typeof L.Account.Bookmarks.update==='function')try{L.Account.Bookmarks.update();}catch(ignore){}
+      if(!['confirmed','suppressed'].includes(result.status))await kpFeedback(c,j,result.reason&&result.reason.indexOf('readback_conflict')===0?'readback_conflict':result.status);
+    }
+    function kpOutstanding(r){
+      var c=r&&r.counts||{},n=0;['book','history'].forEach(function(g){var x=c[g]||{};n+=Number(x.mapping||0)+Number(x.ready||0)+Number(x.uncertain||0);});return n;
+    }
+    async function kpRun(){
+      if(STOPPED||!kpEnabled())return;
+      if(kpBusy||kpScanning||running||deliveryBusy||historyBusy||sourceJob||historyJob||win.document&&win.document.visibilityState==='hidden'){kpSchedule(15000);return;}
+      kpBusy=true;
+      try{
+        var c=await kpOpen(),r=await kpRpc(c,'work');
+        if(r.status!=='import_status'||r.phase!=='running'){kpLast=r.status;kpEnable(false);return;}
+        if(!Array.isArray(r.work)||r.work.length>3)throw Error('invalid_work');
+        for(var i=0;i<r.work.length&&kpEnabled()&&kpSame(c);i++){
+          try{await kpProcess(c,r.work[i]);}catch(e){if(kpSame(c))await kpFeedback(c,r.work[i],errorCode(e));else throw e;}
+        }
+        r=await kpRpc(c,'status');
+        if(r.status==='import_status'&&!kpOutstanding(r)){kpLast='completed';kpEnable(false);}
+      }catch(e){kpLast=errorCode(e);}
+      finally{kpBusy=false;kpSchedule(45000);}
+    }
+    async function kpPrepare(){
+      if(kpScanning||kpBusy)return;
+      kpScanning=true;
+      try{
+        var c=await kpOpen(),existing=await kpRpc(c,'status');
+        if(existing.status!=='import_none'){kpLast=existing.status;return kpShow(c,existing);}
+        var raw=await kpGet(c,'bookmarks');
+        if(Number(raw&&raw.status)!==200||!Array.isArray(raw.items)||raw.items.length>10)throw Error('folder_scan_limit');
+        var ids=raw.items.map(function(f){return String(f&&f.id||'');});
+        var scan=await cubReader.kinoPubRead({get:function(p,q){return kpGet(c,p,q);},context:function(){return kpSame(c)?{scope:c.sourceScope,session:c.sourceSession}:null;},selectedFolders:ids,history:true,maxPages:20});
+        var got=scan.folders.map(function(f){return f.id;}).sort();
+        if(JSON.stringify(got)!==JSON.stringify(ids.slice().sort()))throw Error('folder_scan_changed');
+        var items=kpPlan.plan(scan),b=items.filter(function(x){return x.target_group==='book';}).length,h=items.length-b;
+        kpLast='snapshot_verified';
+        L.Select.show({title:'KinoPub → CUB: '+b+' избранных, '+h+' карточек истории. Только отсутствующие, без дат и таймкодов.',
+          items:[{title:'Отмена'},{title:'Запустить разовый импорт',approve:true}],
+          onSelect:async function(x){if(!x||!x.approve)return;try{
+            if(!kpSame(c))throw Error('scope_changed');
+            var r=await kpRpc(c,'start',{items:items});if(r.status!=='import_status')throw Error(r.status);
+            kpEnable(true);kpSchedule(1000);kpShow(c,r);
+          }catch(e){note('KinoPub: '+errorCode(e));}}});
+      }catch(e){kpLast=errorCode(e);note('KinoPub: '+kpLast+'; импорт не запущен');}
+      finally{kpScanning=false;}
+    }
+    function kpShow(c,r){
+      var rows=[{title:'KinoPub → CUB · '+kpLast},{title:'Без удаления, без обратной записи и таймкодов'}];
+      if(r.status==='import_none')rows.push({title:'Считать все папки и историю',action:'prepare'});
+      else if(r.status==='import_status'){
+        ['book','history'].forEach(function(g){
+          var q=r.counts&&r.counts[g]||{},sum=Object.keys(q).reduce(function(n,k){return n+Number(q[k]||0);},0);
+          rows.push({title:(g==='book'?'Избранное':'История')+': '+sum+' · добавлено '+(q.confirmed||0)+' · уже есть '+(q.present||0)+' · ранее было '+(q.suppressed||0)+' · проверка '+(q.review||0)+' · осталось '+((q.mapping||0)+(q.ready||0)+(q.uncertain||0))});
+        });
+        if(kpOutstanding(r))rows.push({title:r.phase==='paused'?'Продолжить импорт':'Приостановить импорт',action:r.phase==='paused'?'resume':'pause'});
+        if(r.review&&r.review.length)r.review.forEach(function(x){rows.push({title:'ID '+x.source_id+' · '+x.reason});});
+      }else rows.push({title:'Статус: '+r.status});
+      L.Select.show({title:'Одноразовый импорт KinoPub',items:rows,onSelect:async function(x){
+        if(!x||!x.action)return;if(x.action==='prepare')return kpPrepare();
+        try{if(!kpSame(c))throw Error('scope_changed');
+          if(x.action==='pause'){kpEnable(false);kpCancel();}
+          var next=await kpRpc(c,x.action);if(x.action==='resume'&&next.status==='import_status'){kpEnable(true);kpSchedule(1000);}kpShow(c,next);
+        }catch(e){note('KinoPub: '+errorCode(e));}
+      }});
+    }
+    async function kpReport(){
+      if(kpBusy||kpScanning){note('KinoPub: сверка выполняется');return;}
+      try{var c=await kpOpen(),r=await kpRpc(c,'status');kpShow(c,r);}
+      catch(e){note('KinoPub: '+errorCode(e));}
+    }
+    /* KINOPUB_IMPORT_END */
     function foreground(){
       if(STOPPED)return;
+      if(kpEnabled()&&kpTimer===null&&!kpBusy)kpSchedule(1000);
       hForeground();
       if(running||historyBusy||historyJob||Date.now()-lastAt<INTERVAL)return;
       var d;try{d=read();}catch(ignore){return;}
       if(d&&d.enabled)scan(false);
     }
-    function start(){historyStopped=false;schedule();}
-    function stop(){historyStopped=true;hCancel();clearTimer();showWhenDone=false;}
-    return {toggle:toggle,toggleDelivery:toggleDelivery,scan:function(){scan(true);},report:report,historyReport:hReport,foreground:foreground,start:start,stop:stop,verifyHDRezkaCard:verifyHDRezkaCard};
+    function start(){historyStopped=false;schedule();if(kpEnabled())kpSchedule(15000);}
+    function stop(){historyStopped=true;hCancel();clearTimer();kpCancel();showWhenDone=false;}
+    return {toggle:toggle,toggleDelivery:toggleDelivery,scan:function(){scan(true);},report:report,historyReport:hReport,kpReport:kpReport,foreground:foreground,start:start,stop:stop,verifyHDRezkaCard:verifyHDRezkaCard};
   })();
 
   function registerSettings() {
@@ -4587,6 +4782,7 @@ function createHistoryObservation(){
     button('lsp_universal_favorites_status','Universal Sync: состояние','Базовая сверка, очередь; выбери новую карточку для ручного подтверждения.',universalFavorites.report);
     button('lsp_universal_favorites_delivery','Universal Sync: доставка в CUB','Включить или выключить доставку новых закладок на одном устройстве.',universalFavorites.toggleDelivery);
     button('lsp_universal_history','Universal Sync: история просмотров','Наблюдение сайта, обычная история CUB. Подробный журнал и таймкод не записываются.',universalFavorites.historyReport);
+    button('lsp_kp_import','KinoPub: разовый импорт в CUB','Все папки и отсутствующие карточки истории; только добавление.',universalFavorites.kpReport);
     button('lsp_import_legacy','Импортировать историю «Продолжить»',
       'Перенести только отсутствующие в облаке записи ARST без удаления исходных данных',
       importLegacyHistory);
