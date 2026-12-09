@@ -170,7 +170,7 @@ begin
  if p_device is null or p_cub_user is null or p_cub_user !~ '^[A-Za-z0-9_-]{1,60}$'
  or p_cub_profile is null or p_cub_profile !~ '^[A-Za-z0-9_-]{1,60}$' or p_source is null or length(p_source) not between 1 and 1024
  or p_action is null or p_action not in ('bind','status','pause','enable_auto','disable_auto','seed','snapshot','health','cycle','candidate_feedback','work_feedback','lookup','enqueue','work','claim','observe','arm','finish','expire','reconcile')
- or jsonb_typeof(p_data) is distinct from 'object' or octet_length(p_data::text)>500000 then
+ or jsonb_typeof(p_data) is distinct from 'object' or octet_length(p_data::text)>case when p_action='snapshot' then 1500000 else 500000 end then
    return jsonb_build_object('status','invalid_request');
  end if;
  if not exists(select 1 from public.lsp_devices where user_id=u and device_id=p_device) then return jsonb_build_object('status','device_unregistered');end if;
@@ -250,7 +250,7 @@ begin
  if p_action='work_feedback' then
    -- One bounded batch. Rotate work, never reset an attempt or permit a POST.
    if jsonb_typeof(p_data->'keys') is distinct from 'array' or jsonb_array_length(p_data->'keys')>100 or
-      exists(select 1 from jsonb_array_elements(p_data->'keys') j(v) where jsonb_typeof(v)<>'string' or (v#>>'{}') !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$') then return jsonb_build_object('status','invalid_feedback');end if;
+      exists(select 1 from jsonb_array_elements(p_data->'keys') j(v) where jsonb_typeof(j.v)<>'string' or (j.v#>>'{}') !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$') then return jsonb_build_object('status','invalid_feedback');end if;
    update lsp_universal_private.delivery set updated_at=clock_timestamp()
      where owner_id=u and target_scope=tgt and target_group='history' and media_key in (select jsonb_array_elements_text(p_data->'keys'))
      and state in ('pending','leased','attempted','uncertain');

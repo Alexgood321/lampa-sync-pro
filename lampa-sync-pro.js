@@ -3582,7 +3582,7 @@ function createMetadataResolver(){
     }
     function validObserved(c,id){
       return deliveryContext(c)&&eligible&&eligible[id]===true&&eligibleContext&&same(eligibleContext)&&
-        Date.now()-eligibleAt<15*60*1000;
+        Date.now()>=eligibleAt&&Date.now()-eligibleAt<15*60*1000;
     }
     function snapshotSeed(raw,group){
       var v=raw&&raw.version;
@@ -3927,7 +3927,7 @@ function createHistoryObservation(){
       return two(date.getDate())+'.'+two(date.getMonth()+1)+' '+two(date.getHours())+':'+two(date.getMinutes())+':'+two(date.getSeconds());
     }
     function hValid(c,id){
-      return hContext(c)&&historyEligible&&historyEligible[id]===true&&historyCtx&&same(historyCtx)&&Date.now()-historyAt<15*60*1000;
+      return hContext(c)&&historyEligible&&historyEligible[id]===true&&historyCtx&&same(historyCtx)&&Date.now()>=historyAt&&Date.now()-historyAt<15*60*1000;
     }
     function hCloud(c,a,d){return cloud(c,a,d,true);}
     async function hTelemetry(c,phase,code){
@@ -4178,7 +4178,7 @@ function createHistoryObservation(){
         {title:'Статус: '+(historyStatus==='off'&&d&&d.enabled?'сверка после запуска ещё не завершена':historyStatus)},
         {title:'Планировщик истории: '+({off:'выключен',startup:'запуск',scheduled:'активен',running:'сверка выполняется',waiting_busy:'ожидает освобождения источника',waiting_context:'ожидает подключения',hidden:'приложение неактивно',retry_error:'повтор после ошибки'}[historyScheduleState]||historyScheduleState)},
         {title:'Последняя попытка: '+hTime(historyAttemptAt)},
-        {title:'Последняя успешная сверка: '+hTime(d&&d.scannedAt)},
+        {title:'Последнее локальное наблюдение: '+hTime(d&&d.scannedAt)},
         {title:'Следующая проверка: '+hTime(historyNextAt)},
         {title:'Интервал истории: 5 мин; занятость 15 сек.; ошибка 1–10 мин.'},
         {title:'Базовая сверка: '+(d&&d.revision?'создана, без импорта':'не выполнена')},
@@ -4195,7 +4195,7 @@ function createHistoryObservation(){
         Object.keys(labels).forEach(function(k){if(historyDiagnostics.reasons[k])rows.push({title:labels[k]+': '+historyDiagnostics.reasons[k]});});
         if(historyDiagnostics.skippedRows)rows.push({title:historyProof&&historyProof.safe?(historyProof.isolated?'Одна стабильная строка без HD ID изолирована; остальные записи разрешены.':'Проблемные строки изолированы по HD ID; остальные записи разрешены.'):'Неполное наблюдение: автоматическая доставка приостановлена; отдельная ручная проверка доступна.'});
       }
-      if(historyHealth){rows.push({title:'Облачный watchdog: '+({healthy:'в норме',overdue:'пропущен срок',paused:'пауза',no_baseline:'нет базовой сверки',unknown:'ожидание'}[historyHealth.watchdog]||historyHealth.watchdog)});rows.push({title:'Ошибок подряд: '+(historyHealth.failures||0)});if(Number.isSafeInteger(historyHealth.waiting_mapping))rows.push({title:'Облачные кандидаты: '+historyHealth.waiting_mapping});if(Number.isSafeInteger(historyHealth.review_pending))rows.push({title:'Облачные записи для проверки: '+historyHealth.review_pending});}
+      if(historyHealth){rows.push({title:'Последняя облачная сверка: '+hTime(historyHealth.last_scan)});rows.push({title:'Облачный watchdog: '+({healthy:'в норме',overdue:'пропущен срок',paused:'пауза',no_baseline:'нет базовой сверки',unknown:'ожидание'}[historyHealth.watchdog]||historyHealth.watchdog)});rows.push({title:'Ошибок подряд: '+(historyHealth.failures||0)});if(Number.isSafeInteger(historyHealth.waiting_mapping))rows.push({title:'Облачные кандидаты: '+historyHealth.waiting_mapping});if(Number.isSafeInteger(historyHealth.review_pending))rows.push({title:'Облачные записи для проверки: '+historyHealth.review_pending});}
       if(historyProof){if(historyProof.burst||historyProof.gap)rows.push({title:'Большой пакет / долгий простой: новые карточки сохранены для проверки, без автоимпорта'});rows.push({title:'Облачная сверка: '+historyProof.scan_no+' · '+(historyProof.safe?(historyProof.isolated?'стабильная изоляция':'идентификаторы учтены'):'требуется стабильная сверка')});rows.push({title:'Кандидатов по изменению списка: '+historyProof.eligible.length});rows.push({title:'Сезоны/серии сохранены отдельно; точное время просмотра не подменяется.'});}
       if(historyServer&&historyServer.counts)['pending','leased','attempted','uncertain','confirmed','suppressed'].forEach(function(k){var n=historyServer.counts[k];if(Number.isSafeInteger(n))rows.push({title:'Очередь истории '+k+': '+n});});
       if(d){
