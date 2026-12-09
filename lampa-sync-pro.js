@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.2.3';
+  var VERSION = '0.2.4';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -1827,6 +1827,94 @@ function selectResume(snapshot,media,approval,owner,device){
     stateListeners.push(listener);
     return function(){stateListeners=stateListeners.filter(function(x){return x!==listener;});};
   }
+  /* EPISODE_VIEW_V1_BEGIN */
+function createEpisodeViewV1(){
+  function integer(v){return typeof v==='number'&&Number.isSafeInteger(v)&&v>=0;}
+  function validKey(k,e){
+    return /^(tmdb:(tv|movie):[1-9]\d{0,11}|imdb:tt\d{1,12}|kinopoisk:[1-9]\d{0,11})$/.test(k||'')&&
+      /^(movie|s(?:0|[1-9]\d{0,2}):e[1-9]\d{0,3})$/.test(e||'')&&
+      !(k.indexOf('tmdb:movie:')===0&&e!=='movie')&&!(k.indexOf('tmdb:tv:')===0&&e==='movie');
+  }
+  function fold(saved,events){
+    var r=saved;
+    for(var i=0;i<events.length;i++){
+      var e=events[i],k=e.kind;
+      if(k==='marked_unwatched'||k==='deleted')r={state:'reset',basis:'none',pending:true};
+      else if(k==='marked_complete'||k==='completed'){
+        var basis=k==='completed'?'playback':e.completion_basis==='inferred'?'inferred':'manual';
+        if(r&&r.state==='completed'&&(r.basis==='manual'||basis==='inferred'&&r.basis!=='inferred'))basis=r.basis;
+        r={state:'completed',basis:basis,pending:true};
+      }else if(['started','progress','paused','stopped'].includes(k)){
+        if(!r||r.state!=='completed')r={state:'in_progress',basis:'none',pending:true};
+      }
+    }
+    return r;
+  }
+  function view(record,rows,sourceKey){
+    var state=record&&record.state;
+    var status=state==='completed'?(record.basis==='inferred'?'inferred':'done'):state==='in_progress'?'started':state==='reset'?'none':'unknown';
+    var best=null,duplicate=false;
+    // Positions are source-specific. Never take the maximum percentage or invent
+    // a position for a manual/assumed completion. Display only a checked row.
+    if(status==='started'&&!(record&&record.pending)){
+      for(var i=0;i<rows.length;i++){
+        var row=rows[i];
+        if(!row||row.deleted||typeof row.source_key!=='string'||!row.source_key||
+          (sourceKey&&row.source_key!==sourceKey)||!integer(row.position_seconds)||!integer(row.duration_seconds)||
+          row.duration_seconds<=0||row.position_seconds>row.duration_seconds+30||
+          !integer(row.updated_revision)||!['torrent','lampac','hdrezka','kinopub'].includes(row.source_kind))continue;
+        if(!best||row.updated_revision>best.updated_revision){best=row;duplicate=false;}
+        else if(row.updated_revision===best.updated_revision&&row.source_key!==best.source_key)duplicate=true;
+      }
+    }
+    if(duplicate)best=null;
+    return {status:status,state:state||'unknown',basis:record&&record.basis||'none',
+      known:!!record,pending:!!(record&&record.pending),
+      position_seconds:best?Math.min(best.position_seconds,best.duration_seconds):null,
+      duration_seconds:best?best.duration_seconds:null,
+      percent:status==='done'||status==='inferred'?100:best?Math.min(100,100*best.position_seconds/best.duration_seconds):null,
+      source_kind:best?best.source_kind:null,source_key:best?best.source_key:null};
+  }
+  return Object.freeze({validKey:validKey,fold:fold,view:view});
+}
+  /* EPISODE_VIEW_V1_END */
+  var episodeViewCore=createEpisodeViewV1();
+  // Metadata verification is read-only and fenced to the current Sync account.
+  // Provider IDs are never silently interpreted as TMDB IDs.
+  function episodeTmdb(path){
+    var owner=state.userId,device=state.deviceId,api=L.Api&&L.Api.sources&&L.Api.sources.tmdb;
+    return new Promise(function(resolve){
+      if(STOPPED||!loaded||!state.auth||!owner||!device||!api||typeof api.get!=='function')return resolve(null);
+      var settled=false,t=setTimeout(function(){finish(null);},12000);
+      function finish(r){if(settled)return;settled=true;clearTimeout(t);
+        resolve(!STOPPED&&state.auth&&state.userId===owner&&state.deviceId===device&&r&&typeof r==='object'?r:null);}
+      try{api.get(path,{},finish,function(){finish(null);});}catch(ignore){finish(null);}
+    });
+  }
+  async function verifyKinoPubCard(media,imdb){
+    var m=typeof media==='string'&&media.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
+    function external(x){var v=String(x==null?'':x).replace(/^tt/i,'');return /^\d{1,12}$/.test(v)&&Number(v)>0?String(Number(v)):'';}
+    var id=external(imdb);if(!m||!id)return false;
+    var row=await episodeTmdb(m[1]+'/'+m[2]+'?append_to_response=external_ids');
+    return !!row&&String(row.id)===m[2]&&(!row.media_type||row.media_type===m[1])&&
+      !!row.external_ids&&external(row.external_ids.imdb_id)===id;
+  }
+  async function verifyEpisodeNumbers(media,season,numbers){
+    var m=typeof media==='string'&&media.match(/^tmdb:tv:([1-9]\d{0,11})$/);
+    if(!m||!Number.isInteger(season)||season<0||season>999||!Array.isArray(numbers)||!numbers.length||numbers.length>1000||
+      numbers.some(function(n){return !Number.isInteger(n)||n<1||n>9999;})||new Set(numbers).size!==numbers.length)return false;
+    var row=await episodeTmdb('tv/'+m[1]+'/season/'+season);
+    if(!row||row.season_number!==season||!Array.isArray(row.episodes)||row.episodes.length!==numbers.length)return false;
+    var expected=row.episodes.map(function(e){return e&&e.season_number===season?e.episode_number:null;});
+    return new Set(expected).size===expected.length&&expected.every(function(n){return numbers.indexOf(n)>=0;});
+  }
+  function getEpisodeView(card,episode,sourceKey) {
+    if(STOPPED||!loaded||!state.auth)return null;
+    var key=typeof card==='string'?card:mediaKey(card),ep=str(episode);
+    if(!episodeViewCore.validKey(key,ep)||sourceKey!=null&&(typeof sourceKey!=='string'||sourceKey.length>1000))return null;
+    var rows=(state.snapshot&&state.snapshot.source_progress||[]).filter(function(row){return row.media_key===key&&row.episode_key===ep;});
+    return episodeViewCore.view(getEpisodeState(key,ep),rows,sourceKey||'');
+  }
   function getEpisodeState(card,episode) {
     var key=typeof card==='string'?card:mediaKey(card);
     var ep=str(episode);
@@ -1841,21 +1929,7 @@ function selectResume(snapshot,media,approval,owner,device){
         break;
       }
     }
-    for(var i=state.outbox.length-1;i>=0;i--){
-      var e=state.outbox[i];
-      if(e.media_key!==key || e.episode_key!==ep)continue;
-      if(e.kind==='marked_complete')return {state:'completed',
-        basis:e.completion_basis==='inferred'?'inferred':'manual',pending:true};
-      if(e.kind==='completed')return {state:'completed',basis:'playback',pending:true};
-      if(e.kind==='marked_unwatched'||e.kind==='deleted')
-        return {state:'reset',basis:'none',pending:true};
-      if(e.kind==='started'||e.kind==='progress'||e.kind==='paused'||e.kind==='stopped'){
-        // The server keeps completed episodes completed across later playback starts.
-        if(saved && saved.state==='completed')return saved;
-        return {state:'in_progress',basis:'none',pending:true};
-      }
-    }
-    return saved;
+    return episodeViewCore.fold(saved,state.outbox.filter(function(e){return e.media_key===key&&e.episode_key===ep;}));
   }
   function markEpisode(card,episode,watched,basis) {
     if(!loaded || !state.auth || !state.deviceId)return false;
@@ -3971,6 +4045,18 @@ function createHistoryObservation(){
       return hContext(c)&&historyEligible&&historyEligible[id]===true&&historyCtx&&same(historyCtx)&&Date.now()>=historyAt&&Date.now()-historyAt<15*60*1000;
     }
     function hCloud(c,a,d){return cloud(c,a,d,true);}
+    // The existing owner/device/CUB-profile fence also guards this read-only
+    // lookup. A mapping lookup never enqueues CUB work or modifies the ledger.
+    async function verifyHDRezkaCard(media,sourceId){
+      if(!/^tmdb:(movie|tv):[1-9]\d{0,11}$/.test(media||'')||! /^[1-9]\d{0,11}$/.test(String(sourceId||'')))return false;
+      var c=context();
+      if(!c||!hContext(c))return false;
+      try{
+        var r=await hCloud(c,'lookup',{source_id:String(sourceId)});
+        return hContext(c)&&r.status==='mapped'&&r.media===media&&
+          ['verified_external_id','matched_metadata','manual_confirmed'].includes(r.evidence);
+      }catch(ignore){return false;}
+    }
     async function hTelemetry(c,phase,code){
       if(!hContext(c))return;
       try{await hCloud(c,'cycle',{phase:phase,code:code});}catch(ignore){}
@@ -4455,7 +4541,7 @@ function createHistoryObservation(){
     }
     function start(){historyStopped=false;schedule();}
     function stop(){historyStopped=true;hCancel();clearTimer();showWhenDone=false;}
-    return {toggle:toggle,toggleDelivery:toggleDelivery,scan:function(){scan(true);},report:report,historyReport:hReport,foreground:foreground,start:start,stop:stop};
+    return {toggle:toggle,toggleDelivery:toggleDelivery,scan:function(){scan(true);},report:report,historyReport:hReport,foreground:foreground,start:start,stop:stop,verifyHDRezkaCard:verifyHDRezkaCard};
   })();
 
   function registerSettings() {
@@ -4661,7 +4747,7 @@ function createHistoryObservation(){
   win.LampaSyncPro={status:status,sync:function(){sync(true);},destroy:destroy,
     getResume:function(card){var key=typeof card==='string'?card:mediaKey(card),rec=findCachedResume(key);
       return rec&&rec.source_kind==='hdrezka'?hdrezkaShadow.resumeRecord(key,rec):rec;},
-    getEpisodeState:getEpisodeState,markEpisode:markEpisode,onChange:onStateChange,
+    episodeViewVersion:1,getEpisodeView:getEpisodeView,verifyHDRezkaCard:universalFavorites.verifyHDRezkaCard,verifyKinoPubCard:verifyKinoPubCard,verifyEpisodeNumbers:verifyEpisodeNumbers,getEpisodeState:getEpisodeState,markEpisode:markEpisode,onChange:onStateChange,
     importLegacy:importLegacyHistory,hdrezkaShadow:hdrezkaShadow.api};
   if (win.appready) boot();
   else subscribe(L.Listener,'app',function(e){if(e && e.type==='ready')boot();});

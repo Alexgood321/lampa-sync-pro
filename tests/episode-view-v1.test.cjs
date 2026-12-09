@@ -1,0 +1,14 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs');
+const coreText=fs.readFileSync(require.resolve('../adapters/episode-view-v1.cjs'),'utf8').replace(/\nmodule\.exports=createEpisodeViewV1\(\);\s*$/,'');
+const core=require('../adapters/episode-view-v1.cjs');
+const source=fs.readFileSync(require.resolve('../lampa-sync-pro.js'),'utf8');
+test('exact runtime parity',()=>assert.ok(source.includes(coreText)));
+test('typed identity and specials',()=>{assert.equal(core.validKey('tmdb:tv:42','s0:e1'),true);assert.equal(core.validKey('tmdb:movie:42','s1:e1'),false);assert.equal(core.validKey('tmdb:tv:42','movie'),false);assert.equal(core.validKey('tmdb:tv:42','s1:e0'),false);});
+const row=(p,r,k='hdrezka:1:2:3:4')=>({source_kind:'hdrezka',source_key:k,position_seconds:p,duration_seconds:1000,updated_revision:r,deleted:false});
+test('newest checkpoint rather than maximum percent',()=>{let x=core.view({state:'in_progress'},[row(900,1),row(100,2)],'');assert.equal(x.status,'started');assert.equal(x.percent,10);assert.equal(x.position_seconds,100);});
+test('exact source isolation, zero without fabricated times',()=>{let x=core.view({state:'in_progress'},[row(200,2)],'other');assert.equal(x.percent,null);assert.equal(x.status,'started');assert.equal(core.view({state:'in_progress'},[],'').position_seconds,null);});
+test('completed/reset hide old checkpoints; inferred distinct',()=>{assert.equal(core.view({state:'reset'},[row(900,2)],'').percent,null);assert.equal(core.view({state:'completed',basis:'inferred'},[row(900,2)],'').status,'inferred');assert.equal(core.view({state:'completed',basis:'manual'},[row(900,2)],'').position_seconds,null);assert.equal(core.view(null,[],'').status,'unknown');});
+test('pending completion survives subsequent ordinary start; reset and inferred precedence',()=>{assert.equal(core.fold(null,[{kind:'marked_complete'},{kind:'started'}]).state,'completed');assert.equal(core.fold({state:'completed',basis:'manual'},[{kind:'marked_complete',completion_basis:'inferred'}]).basis,'manual');assert.equal(core.fold({state:'completed'},[{kind:'marked_unwatched'}]).state,'reset');});
+test('pending action cannot expose stale checkpoint',()=>{assert.equal(core.view({state:'in_progress',pending:true},[row(900,2)],'').position_seconds,null);});
+test('invalid/deleted source records never display positions',()=>{assert.equal(core.view({state:'in_progress'},[{...row(100,1),deleted:true},{...row(9000,2)}],'').position_seconds,null);});
