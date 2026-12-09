@@ -215,3 +215,8 @@ jobs:
         run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/universal_history_import_v1.sql
       - name: Universal one-shot import regression
         run: psql -v ON_ERROR_STOP=1 -f tests/universal_history_import_v1.sql
+
+      - name: History delivery preflight backoff schema
+        run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/universal_history_delivery_v022.sql
+      - name: History delivery backoff and fence regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/universal_history_delivery_v022.sql

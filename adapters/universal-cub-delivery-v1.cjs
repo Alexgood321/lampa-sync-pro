@@ -40,7 +40,7 @@ function createExecutor(readback){
    }
    async function observe(){
      if(!same())throw Error("scope_changed");
-     let raw;try{raw=await cub.dump();}catch(_){if(!same())throw Error("scope_changed");return {state:"unknown"};}
+     let raw;try{raw=await cub.dump();}catch(e){if(!same())throw Error("scope_changed");return {state:"unknown",reason:e&&e.message==="cub_read_timeout"?"readback_timeout":"readback_dump_failed"};}
      if(!same())throw Error("scope_changed");
      return readback(raw,media,group);
    }
@@ -51,7 +51,15 @@ function createExecutor(readback){
      if(!Number.isSafeInteger(claim.fence)||claim.fence<1)return result("queue_unknown");
      fence=claim.fence;
      const before=await observe();
-     if(!["present","absent"].includes(before.state)||!validRevision(before.version))return result("readback_blocked");
+     if(!["present","absent"].includes(before.state)||!validRevision(before.version)){
+       const reason=before.state==="conflict"?"readback_conflict":before.reason||
+         (["present","absent"].includes(before.state)?"readback_revision_invalid":"readback_unknown");
+       let deferred=false;
+       if(group==="history"){
+         try{const r=await step("defer",{observation:reason});deferred=r.status==="deferred";}catch(_){if(!same())throw Error("scope_changed");}
+       }
+       return {...result("readback_blocked"),reason,deferred};
+     }
      if(before.state==="present"){
        const receipt=await step("observe",{revision:before.version,observation:"present"});
        return result(receipt.status==="confirmed"&&receipt.fence===fence?"confirmed":"unconfirmed");

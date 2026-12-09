@@ -1,0 +1,3 @@
+# History delivery 0.2.2
+
+Preflight CUB failures now carry a bounded reason. History-only fenced defer releases a leased operation before arm and stores a retry time. Identity conflicts wait 30 minutes initially, other failures 1 minute initially; exponential limits 4 hours / 10 minutes. No attempted or uncertain operation can be reset. Work excludes live leases and deferred items; normal source capture remains independent. Watchdog distinguishes stale source from delivery stalled (15 minutes with active outstanding work and no confirmed delivery). Import speed unchanged until live validation. Rollback: reinstall 0.2.1 and apply rollback functions; retain all receipts and additive columns. Apply server schema before publishing client.
