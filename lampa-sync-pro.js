@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.2.0-pilot | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.2.1-pilot | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.2.0';
+  var VERSION = '0.2.1';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3855,7 +3855,7 @@ function createHistoryObservation(){
 }
     /* UNIVERSAL_HISTORY_END */
     var historyCore=createHistoryObservation(),HKEY='lsp_universal_history_observation_v1',historyBusy=false,historyJob=null,historyStatus='off',historyServer=null,historyEligible=null,historyCtx=null,historyAt=0,historyDetailed=null,historyDiagnostics=null,historyProof=null,historyMatchReasons=Object.create(null);
-    var historyTimer=null,historyNextAt=0,historyAttemptAt=0,historyScheduleState='off',historyRequested=false,historyStopped=false,historyFailures=0,historyHealth=null,historyReview=Object.create(null);
+    var historyTimer=null,historyNextAt=0,historyAttemptAt=0,historyScheduleState='off',historyRequested=false,historyStopped=false,historyFailures=0,historyHealth=null,historyReview=Object.create(null),historyImport=null,historyImportContext=null;
     function hRead(){var raw=win.localStorage.getItem(HKEY);return raw===null?null:historyCore.validate(JSON.parse(raw));}
     function hSave(d){historyCore.validate(d);var raw=JSON.stringify(d);if(raw.length>4000000)throw Error('history_journal_limit');win.localStorage.setItem(HKEY,raw);if(win.localStorage.getItem(HKEY)!==raw)throw Error('history_journal_write');}
     function hContext(c){
@@ -3941,6 +3941,57 @@ function createHistoryObservation(){
     async function hFeedback(c,id,code){
       if(!hValid(c,id))return;
       try{await hCloud(c,'candidate_feedback',{source_id:id,reason:/^[a-z_]{1,60}$/.test(code)?code:'mapping_error'});}catch(ignore){}
+    }
+    async function hImport(c,action,data){
+      if(!hContext(c))throw Error('scope_changed');
+      var r=await hCloud(c,action,data);
+      if(!hContext(c))throw Error('scope_changed');
+      if(r.status==='import_none'){historyImport=null;historyImportContext=null;return null;}
+      if(r.status!=='import_status'||!['requested','running','paused'].includes(r.phase)||
+         !Number.isSafeInteger(r.total)||r.total<0||r.total>3000||!r.counts||!Array.isArray(r.work)||r.work.length>3||
+         !Array.isArray(r.review)||r.review.length>20)throw Error('history_'+r.status);
+      historyImport=r;historyImportContext=c;return r;
+    }
+    function hImportCurrent(c){return historyImport&&historyImportContext&&same(historyImportContext)&&hContext(c)?historyImport:null;}
+    function hImportActive(){
+      var c=context(),r=c&&hImportCurrent(c),n=r&&r.counts;
+      return !!(r&&r.phase==='running'&&((n.mapping||0)+(n.pending||0)+(n.leased||0)>0));
+    }
+    async function hImportFeedback(c,id,code){
+      if(!hValid(c,id))return;
+      try{await hCloud(c,'import_feedback',{source_id:id,reason:/^[a-z_]{1,60}$/.test(code)?code:'mapping_error'});}catch(ignore){}
+    }
+    async function hImportBatch(c,next){
+      var job=await hImport(c,'import_work');
+      if(!job||job.phase!=='running')return;
+      for(var i=0;i<job.work.length;i++){
+        var id=job.work[i];
+        if(typeof id!=='string'||!(/^[1-9]\d{0,11}$/).test(id)||!hValid(c,id))continue;
+        var item=next.rows.find(function(r){return r.sourceId===id;});if(!item)continue;
+        try{
+          var match=await hMatch(c,item,false);
+          if(match.match)await hEnqueue(c,item,match,'backfill');
+          else{
+            var reason=match.reason||(match.conflict?'mapping_conflict':'corroboration_missing');
+            await hImportFeedback(c,id,reason);
+          }
+        }catch(e){await hImportFeedback(c,id,errorCode(e));}
+      }
+    }
+    async function hImportMenu(action){
+      if(running||deliveryBusy||historyBusy||sourceJob||historyJob)return note('Universal Sync: сверка уже выполняется');
+      var c=context();if(!c||!hContext(c))return note('Universal Sync: включи наблюдение истории');
+      function run(){
+        if(!hContext(c)||running||deliveryBusy||historyBusy||sourceJob||historyJob)return;
+        historyBusy=true;
+        return hImport(c,action).catch(function(e){historyStatus=errorCode(e);}).then(function(){
+          historyBusy=false;
+          if(action==='import_pause')hReport();else hRun(true);
+        });
+      }
+      if(action==='import_request'){
+        L.Select.show({title:'Одноразовый импорт всего списка «Досмотреть» в обычную историю CUB. Даты и таймкоды не переносятся.',items:[{title:'Отмена'},{title:'Запустить импорт без дублей',approve:true}],onSelect:function(a){if(a&&a.approve)return run();}});
+      }else return run();
     }
     async function hSeed(c,raw){
       var r=await hCloud(c,'seed',snapshotSeed(raw,'history'));if(r.status!=='seeded')throw Error('history_'+r.status);
@@ -4086,7 +4137,9 @@ function createHistoryObservation(){
             catch(e){historyMatchReasons[candidates[i].sourceId]=errorCode(e);historyStatus=errorCode(e);await hFeedback(c,candidates[i].sourceId,errorCode(e));}
           }
         }
+        if(safe&&historyProof)await hImportBatch(c,next);
         if(safe)await hDrain(c);
+        if(historyProof)await hImport(c,'import_status');
         if(show)await hDetailed(c);
         historyFailures=0;
       }catch(e){historyStatus=errorCode(e);cycleResult=historyStatus;historyFailures=Math.min(historyFailures+1,10);historyEligible=null;historyCtx=null;}
@@ -4094,16 +4147,16 @@ function createHistoryObservation(){
         await hTelemetry(c,'finish',cycleResult);
         await hHealth(c);
         historyBusy=false;
-        var delay=historyRequested?RETRY_BUSY:historyFailures?Math.min(600000,60000*Math.pow(2,Math.min(historyFailures-1,4))):HISTORY_INTERVAL;
+        var delay=historyRequested?RETRY_BUSY:historyFailures?Math.min(600000,60000*Math.pow(2,Math.min(historyFailures-1,4))):hImportActive()?60000:HISTORY_INTERVAL;
         hSchedule(delay,historyRequested?'waiting_busy':historyFailures?'retry_error':'scheduled');
         if(show&&!STOPPED)hReport();
       }
     }
     function hManual(){hRun(true);}
-    async function hReview(id){
+    async function hReview(id,isImport){
       if(running||deliveryBusy||historyBusy||sourceJob||historyJob||!historyEligible)return note('Universal Sync: сначала выполни свежую сверку истории');
       var c=context();if(!c||!hValid(c,id))return note('Universal Sync: карточка не подтверждена свежей сверкой');
-      var d=hRead(),item=d.pending.find(function(x){return x.sourceId===id;});if(!item)return;
+      var d=hRead(),job=isImport&&hImportCurrent(c),item=(isImport?d.rows:d.pending).find(function(x){return x.sourceId===id;});if(!item||isImport&&(!job||job.phase!=='running'||!job.review.some(function(r){return r.source_id===id;})))return;
       historyBusy=true;note('Universal Sync: проверяем соответствие истории');
       try{
         var match=await hMatch(c,item,true),choices=[];
@@ -4122,7 +4175,7 @@ function createHistoryObservation(){
           L.Select.show({title:'Добавить карточку в обычную историю CUB? Не подробный журнал.',items:[{title:'Отмена'},{title:'Подтвердить: '+item.title,approve:true}],onSelect:async function(a){
             if(!a||!a.approve||running||deliveryBusy||historyBusy||sourceJob||historyJob||!hValid(c,id))return;
             historyBusy=true;
-            try{await hSeed(c,await freshCub(c));await hEnqueue(c,item,selected,'manual');await hDrain(c);}
+            try{await hSeed(c,await freshCub(c));await hEnqueue(c,item,selected,isImport?'backfill':'manual');await hDrain(c);if(isImport)await hImport(c,'import_status');}
             catch(e){historyStatus=errorCode(e);}
             finally{historyBusy=false;hReport();}
           }});
@@ -4197,13 +4250,22 @@ function createHistoryObservation(){
       }
       if(historyHealth){rows.push({title:'Последняя облачная сверка: '+hTime(historyHealth.last_scan)});rows.push({title:'Облачный watchdog: '+({healthy:'в норме',overdue:'пропущен срок',paused:'пауза',no_baseline:'нет базовой сверки',unknown:'ожидание'}[historyHealth.watchdog]||historyHealth.watchdog)});rows.push({title:'Ошибок подряд: '+(historyHealth.failures||0)});if(Number.isSafeInteger(historyHealth.waiting_mapping))rows.push({title:'Облачные кандидаты: '+historyHealth.waiting_mapping});if(Number.isSafeInteger(historyHealth.review_pending))rows.push({title:'Облачные записи для проверки: '+historyHealth.review_pending});}
       if(historyProof){if(historyProof.burst||historyProof.gap)rows.push({title:'Большой пакет / долгий простой: новые карточки сохранены для проверки, без автоимпорта'});rows.push({title:'Облачная сверка: '+historyProof.scan_no+' · '+(historyProof.safe?(historyProof.isolated?'стабильная изоляция':'идентификаторы учтены'):'требуется стабильная сверка')});rows.push({title:'Кандидатов по изменению списка: '+historyProof.eligible.length});rows.push({title:'Сезоны/серии сохранены отдельно; точное время просмотра не подменяется.'});}
+      var job=c&&hImportCurrent(c);
+      if(job){
+        var n=job.counts,done=(n.confirmed||0)+(n.suppressed||0),left=(n.mapping||0)+(n.pending||0)+(n.leased||0),review=(n.review||0)+(n.uncertain||0)+(n.attempted||0)+(n.not_visible||0);
+        rows.splice(3,0,{title:'Одноразовый импорт: '+(job.phase==='requested'?'ожидает свежей сверки':job.phase==='paused'?'пауза':left?'выполняется':review?'обработан, есть исключения':'завершён')},
+          {title:'Импорт: '+done+' / '+job.total+' · подтверждено '+(n.confirmed||0)+' · пропущено как известные '+(n.suppressed||0)},
+          {title:'Осталось: '+left+' · проверка/неопределённость '+review+' · неопознано строк '+(job.quarantined||0)},
+          {title:job.phase==='paused'?'Продолжить одноразовый импорт':'Приостановить одноразовый импорт',action:job.phase==='paused'?'import_resume':'import_pause'});
+        if(d)job.review.forEach(function(r){var item=d.rows.find(function(x){return x.sourceId===r.source_id;});if(item)rows.push({title:'Импорт: проверить '+item.title,subtitle:matchReason(r.reason),importReviewId:r.source_id});});
+      }else if(d&&d.enabled)rows.splice(3,0,{title:'Одноразовый импорт старой истории HDRezka',action:'import_request'});
       if(historyServer&&historyServer.counts)['pending','leased','attempted','uncertain','confirmed','suppressed'].forEach(function(k){var n=historyServer.counts[k];if(Number.isSafeInteger(n))rows.push({title:'Очередь истории '+k+': '+n});});
       if(d){
         d.pending.slice(0,20).forEach(function(x){rows.push({title:'Добавить: '+x.title+(x.season!==null?' · S'+x.season+' E'+x.episode:'')+' · '+(x.dateLabel||'дата не подтверждена'),subtitle:matchReason(historyMatchReasons[x.sourceId]||historyReview[x.sourceId]),reviewId:x.sourceId});});
         d.changes.slice(0,10).forEach(function(x){rows.push({title:'Изменение: '+x.title+(x.season!==null?' · S'+x.season+' E'+x.episode:'')+' · '+(x.dateLabel||'')});});
         d.rows.filter(function(x){return x.dateLabel;}).slice(0,3).forEach(function(x){rows.push({title:'Формат даты HD: '+x.dateLabel});});
       }
-      if(L.Select&&L.Select.show)L.Select.show({title:'Universal Sync · История просмотров',items:rows,onSelect:function(x){if(!x)return;if(x.reviewId)hReview(x.reviewId);else if(x.action==='toggle')hToggle();else if(x.action==='scan')hManual();else if(x.action==='auto')hAuto();}});
+      if(L.Select&&L.Select.show)L.Select.show({title:'Universal Sync · История просмотров',items:rows,onSelect:function(x){if(!x)return;if(x.importReviewId)hReview(x.importReviewId,true);else if(x.reviewId)hReview(x.reviewId);else if(x.action&&x.action.indexOf('import_')===0)hImportMenu(x.action);else if(x.action==='toggle')hToggle();else if(x.action==='scan')hManual();else if(x.action==='auto')hAuto();}});
     }
 
     function report(){

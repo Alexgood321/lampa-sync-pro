@@ -193,6 +193,7 @@ begin
    select coalesce(jsonb_agg(to_jsonb(q)),'[]'::jsonb) into rows from (
      select d.media_key,d.state,(select min(i.source_id) from lsp_universal_private.history_intent i where i.owner_id=u and i.media_key=d.media_key) source_id
      from lsp_universal_private.delivery d where d.owner_id=u and d.target_scope=tgt and d.target_group='history' and d.state in ('pending','leased','attempted','uncertain')
+       and (d.state in ('attempted','uncertain') or exists(select 1 from lsp_universal_private.history_intent x where x.owner_id=u and x.media_key=d.media_key and (x.intent_mode<>'backfill' or lsp_universal_private.history_import_allowed(u,x.source_id,tgt))))
      order by case when d.state in ('pending','leased') then 0 else 1 end,d.updated_at,d.created_at limit 100
    ) q;
    return jsonb_build_object('status','work','items',rows);

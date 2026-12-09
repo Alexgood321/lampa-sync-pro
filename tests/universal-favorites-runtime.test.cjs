@@ -3,7 +3,7 @@ const fs=require('node:fs'),vm=require('node:vm'),test=require('node:test'),asse
 const src=fs.readFileSync(require.resolve('../lampa-sync-pro.js'),'utf8');
 const body=src.slice(src.indexOf('  var universalFavorites=(function(){'),src.indexOf('  function registerSettings() {'));
 function fixture(opts={}){
- const db=new Map(),reports=[],notes=[],timers=new Map(),calls=[],cloudCalls=[],posts=[];let queueState=null,revision=42,rows=[],hPilot=false,hAuto=false,hBound=false,hRows=[],hQueue=new Map(),hSkipped=0,hQuarantine=[],hSeen=new Set(),hEligible=[],hScan=0,hSafe=false;
+ const db=new Map(),reports=[],notes=[],timers=new Map(),calls=[],cloudCalls=[],posts=[];let queueState=null,revision=42,rows=[],hPilot=false,hAuto=false,hBound=false,hRows=[],hQueue=new Map(),hSkipped=0,hQuarantine=[],hSeen=new Set(),hEligible=[],hScan=0,hSafe=false,importPhase=null,importIds=[],importReviews=new Map(),importDone=new Set();
  let seq=0,historyFault=false,cloudSnapshotFault=false,hangHistory=false,releaseHistory=null, items=[{sourceId:'123',title:'Film',year:'2025',kind:'movie'}],fault=false,cubFault=false,scope='source-a',observation=false,hangSource=false,hangCub=false,releaseSource=null,releaseCub=null;
  const state={auth:{},userId:'11111111-1111-1111-1111-111111111111',deviceId:'22222222-2222-2222-2222-222222222222'};
  const permit={sync:true,user:{id:5},profile:{id:1},token:'secret-test-token'};
@@ -40,10 +40,20 @@ function fixture(opts={}){
      if(a==='cycle')return out('cycle_saved');
      if(a==='health')return out('health',{watchdog:'healthy',failures:0});
      if(a==='candidate_feedback'||a==='work_feedback')return out('feedback_saved');
+     if(a==='import_request'){if(!importPhase)importPhase='requested';}
+     if(a==='import_pause')importPhase='paused';
+     if(a==='import_resume')importPhase=importIds.length?'running':'requested';
+     if(a==='import_work'&&importPhase==='requested'&&hSafe){importIds=[...new Set(hRows.map(r=>r.sourceId))];importPhase='running';}
+     if(a==='import_feedback'){importReviews.set(d.source_id,d.reason);return out('feedback_saved');}
+     if(['import_request','import_pause','import_resume','import_status','import_work'].includes(a)){
+       if(!importPhase)return out('import_none');
+       const work=importIds.filter(x=>!importDone.has(x)&&!importReviews.has(x)).slice(0,3);
+       return out('import_status',{phase:importPhase,total:importIds.length,counts:{confirmed:[...hQueue.values()].filter(x=>x.state==='confirmed').length,mapping:work.length,review:importReviews.size},work:importPhase==='running'&&a==='import_work'?work:[],review:[...importReviews].map(([source_id,reason])=>({source_id,reason})),quarantined:hQuarantine.length});
+     }
      if(a==='lookup')return out('not_found');
      if(a==='enable_auto'){assert.ok(hPilot);hAuto=true;return out('auto_enabled');}
      if(a==='disable_auto'){hAuto=false;return out('auto_disabled');}
-     if(a==='enqueue'){assert.ok(d.mode==='manual'||hPilot&&hAuto&&(d.mode==='auto_delta'?hEligible.includes(d.source_id):d.source_date_ms>d.previous_scan_ms));if(!hQueue.has(d.media))hQueue.set(d.media,{media_key:d.media,source_id:d.source_id,state:'pending',mode:d.mode});return out(hQueue.get(d.media).state);}
+     if(a==='enqueue'){assert.ok(d.mode==='backfill'&&importPhase==='running'&&importIds.includes(d.source_id)||d.mode==='manual'||hPilot&&hAuto&&(d.mode==='auto_delta'?hEligible.includes(d.source_id):d.source_date_ms>d.previous_scan_ms));if(d.mode==='backfill'){importDone.add(d.source_id);importReviews.delete(d.source_id);}if(!hQueue.has(d.media))hQueue.set(d.media,{media_key:d.media,source_id:d.source_id,state:'pending',mode:d.mode});return out(hQueue.get(d.media).state);}
      if(a==='work')return out('work',{items:[...hQueue.values()].filter(x=>['pending','leased','attempted','uncertain'].includes(x.state))});
      const j=hQueue.get(d.media);assert.ok(j,'queue item');
      if(a==='claim'){assert.equal(j.state,'pending');j.state='leased';return out('leased',{fence:1,lease_until:new Date(Date.now()+60000).toISOString()});}
@@ -220,4 +230,15 @@ test('local source journal persists before a failed cloud snapshot and later rec
  assert.equal(f.readHistory().revision,old+1);assert.equal(f.readHistory().pending.length,1);assert.equal(f.posts.length,0);
  f.setCloudSnapshotFault(false);f.fire(60000);await f.tick();
  assert.equal(f.readHistory().revision,old+2);assert.equal(f.readHistory().pending.length,1);
+});
+
+test('one-shot historical import is explicit, frozen and resumes without repeat posts',async()=>{
+ const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
+ f.setHistory([hrow(125),hrow(126)]);await historyMenu(f,'scan');assert.equal(f.posts.length,0);
+ await historyMenu(f,'import_request');await historyApprove(f);
+ assert.equal(f.posts.length,2);assert.ok(f.cloudCalls.filter(x=>x[0]==='history:enqueue').every(x=>x[1].mode==='backfill'));
+ await historyMenu(f,'scan');assert.equal(f.posts.length,2);
+ f.pilot.stop();f.pilot.start();f.fire(1000);await f.tick();assert.equal(f.posts.length,2);
+ f.setHistory([hrow(125),hrow(126),hrow(128)]);await historyMenu(f,'scan');assert.equal(f.posts.length,2);
+ f.pilot.historyReport();assert.ok(f.reports.at(-1).items.some(x=>x.title.includes('Импорт: 2 / 2')));
 });
