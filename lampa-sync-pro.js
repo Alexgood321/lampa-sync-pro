@@ -1879,6 +1879,35 @@ function createEpisodeViewV1(){
 }
   /* EPISODE_VIEW_V1_END */
   var episodeViewCore=createEpisodeViewV1();
+  // Metadata verification is read-only and fenced to the current Sync account.
+  // Provider IDs are never silently interpreted as TMDB IDs.
+  function episodeTmdb(path){
+    var owner=state.userId,device=state.deviceId,api=L.Api&&L.Api.sources&&L.Api.sources.tmdb;
+    return new Promise(function(resolve){
+      if(STOPPED||!loaded||!state.auth||!owner||!device||!api||typeof api.get!=='function')return resolve(null);
+      var settled=false,t=setTimeout(function(){finish(null);},12000);
+      function finish(r){if(settled)return;settled=true;clearTimeout(t);
+        resolve(!STOPPED&&state.auth&&state.userId===owner&&state.deviceId===device&&r&&typeof r==='object'?r:null);}
+      try{api.get(path,{},finish,function(){finish(null);});}catch(ignore){finish(null);}
+    });
+  }
+  async function verifyKinoPubCard(media,imdb){
+    var m=typeof media==='string'&&media.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
+    function external(x){var v=String(x==null?'':x).replace(/^tt/i,'');return /^\d{1,12}$/.test(v)&&Number(v)>0?String(Number(v)):'';}
+    var id=external(imdb);if(!m||!id)return false;
+    var row=await episodeTmdb(m[1]+'/'+m[2]+'?append_to_response=external_ids');
+    return !!row&&String(row.id)===m[2]&&(!row.media_type||row.media_type===m[1])&&
+      !!row.external_ids&&external(row.external_ids.imdb_id)===id;
+  }
+  async function verifyEpisodeNumbers(media,season,numbers){
+    var m=typeof media==='string'&&media.match(/^tmdb:tv:([1-9]\d{0,11})$/);
+    if(!m||!Number.isInteger(season)||season<0||season>999||!Array.isArray(numbers)||!numbers.length||numbers.length>1000||
+      numbers.some(function(n){return !Number.isInteger(n)||n<1||n>9999;})||new Set(numbers).size!==numbers.length)return false;
+    var row=await episodeTmdb('tv/'+m[1]+'/season/'+season);
+    if(!row||row.season_number!==season||!Array.isArray(row.episodes)||row.episodes.length!==numbers.length)return false;
+    var expected=row.episodes.map(function(e){return e&&e.season_number===season?e.episode_number:null;});
+    return new Set(expected).size===expected.length&&expected.every(function(n){return numbers.indexOf(n)>=0;});
+  }
   function getEpisodeView(card,episode,sourceKey) {
     if(STOPPED||!loaded||!state.auth)return null;
     var key=typeof card==='string'?card:mediaKey(card),ep=str(episode);
@@ -4718,7 +4747,7 @@ function createHistoryObservation(){
   win.LampaSyncPro={status:status,sync:function(){sync(true);},destroy:destroy,
     getResume:function(card){var key=typeof card==='string'?card:mediaKey(card),rec=findCachedResume(key);
       return rec&&rec.source_kind==='hdrezka'?hdrezkaShadow.resumeRecord(key,rec):rec;},
-    episodeViewVersion:1,getEpisodeView:getEpisodeView,verifyHDRezkaCard:universalFavorites.verifyHDRezkaCard,getEpisodeState:getEpisodeState,markEpisode:markEpisode,onChange:onStateChange,
+    episodeViewVersion:1,getEpisodeView:getEpisodeView,verifyHDRezkaCard:universalFavorites.verifyHDRezkaCard,verifyKinoPubCard:verifyKinoPubCard,verifyEpisodeNumbers:verifyEpisodeNumbers,getEpisodeState:getEpisodeState,markEpisode:markEpisode,onChange:onStateChange,
     importLegacy:importLegacyHistory,hdrezkaShadow:hdrezkaShadow.api};
   if (win.appready) boot();
   else subscribe(L.Listener,'app',function(e){if(e && e.type==='ready')boot();});
