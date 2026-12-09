@@ -44,3 +44,9 @@ test('exact verified IMDb permits missing year but never a contradictory one',()
  assert.equal(core.proof(j,{...d,year:2021},f,full),null);
  assert.equal(core.proof(j,d,f,{...full,external_ids:{imdb_id:'tt9999999'}}),null);
 });
+
+test('metadata fallback requires two distinct explicit bilingual titles and exact provider type',()=>{
+ const j={source_id:'5',provider_type:'serial'},d={id:5,type:'serial',title:'Сериал / Series',year:2022,imdb:0};
+ assert.equal(core.metadataInput(j,d).detail.originalTitle,'Series');
+ for(const bad of [{imdb:123456},{imdb:'bad'},{title:'Only one title'},{title:'Series / Series'},{title:'A / B / C'},{year:0},{id:6},{type:'movie'}])assert.equal(core.metadataInput(j,{...d,...bad}),null);
+});

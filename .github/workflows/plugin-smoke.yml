@@ -246,3 +246,8 @@ jobs:
         run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/import_recovery_v028.sql
       - name: Independent import health and gated recovery regression
         run: psql -v ON_ERROR_STOP=1 -f tests/import_recovery_v028.sql
+
+      - name: Native Lampa card contract and independent repair migration
+        run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/lampa_card_contract_v029.sql
+      - name: Native Lampa contract and paused job regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/lampa_card_contract_v029.sql

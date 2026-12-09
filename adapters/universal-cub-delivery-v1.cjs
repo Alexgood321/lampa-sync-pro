@@ -1,6 +1,6 @@
 'use strict';
-const {targetReadback}=require('./universal-read-v1.cjs');
-function createExecutor(readback){
+const {targetReadback,normalizeCardShape}=require('./universal-read-v1.cjs');
+function createExecutor(readback,normalize){
  "use strict";
  const bounded=(v,max=128)=>typeof v==="string"&&v.length>0&&v.length<=max&&/^[A-Za-z0-9_.:-]+$/.test(v);
  const uuid=v=>typeof v==="string"&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(v);
@@ -9,6 +9,9 @@ function createExecutor(readback){
  function sanitize(card,media){
    const m=typeof media==="string"&&media.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
    if(!m||!obj(card)||card.source!=="tmdb"||String(card.id)!==m[2])return null;
+   const shape=normalize(card);
+   if(shape.conflict||shape.kind!==m[1])return null;
+   card=shape.card;
    const tv=m[1]==="tv",primary=tv?"name":"title",original=tv?"original_name":"original_title",date=tv?"first_air_date":"release_date";
    if(!text(card[primary],250)||!text(card[original],250)||!text(card[date],10)||!/^\d{4}-\d{2}-\d{2}$/.test(card[date])||
        (tv?card.original_title:card.original_name))return null;
@@ -81,4 +84,4 @@ function createExecutor(readback){
  }
  return Object.freeze({deliver,sanitize});
 }
-module.exports=createExecutor(targetReadback);
+module.exports=createExecutor(targetReadback,normalizeCardShape);

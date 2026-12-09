@@ -49,3 +49,17 @@ async function runTests(core,check){
  for(const [name,fn] of cases)await check(name,fn);
 }
 test('isolated CUB delivery',async t=>{await runTests(core,async(name,fn)=>{await t.test(name,async()=>assert.equal(await fn(),true));});});
+
+test('mirrored Lampa series sanitizer and positive readback never duplicate an existing card',async()=>{
+ const tv={id:100,source:"tmdb",name:"Сериал",original_name:"Series",first_air_date:"2021-01-01"};
+ const native={...tv,title:tv.name,original_title:tv.original_name,release_date:tv.first_air_date};
+ assert.deepEqual(core.sanitize(native,"tmdb:tv:100"),tv);
+ assert.equal(core.sanitize({...native,original_title:"Unrelated"},"tmdb:tv:100"),null);
+ const owner="11111111-1111-1111-1111-111111111111",worker="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+ const binding={owner,target:"binding1",cubAccount:"account1",cubProfile:"profile1"};
+ const calls=[];
+ const r=await core.deliver({enabled:true,capabilityVerified:true,legacyHistoryVerified:true,group:"history",card:tv,media:"tmdb:tv:100",worker,binding,context:()=>({...binding,sessionEpoch:"epoch1"}),
+ queue:async a=>{calls.push(a.action);return {status:a.action==="claim"?"leased":"confirmed",fence:1};},
+ cub:{dump:async()=>({version:10,bookmarks:[{type:"history",card_id:100,data:native}]}),add:async()=>{throw Error("must not POST");}}});
+ assert.equal(r.status,"confirmed");assert.equal(r.posted,false);assert.deepEqual(calls,["claim","observe"]);
+});
