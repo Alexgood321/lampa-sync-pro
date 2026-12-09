@@ -38,10 +38,12 @@ begin
    or exists(select 1 from jsonb_array_elements(p_data->'items') j(x) group by x->>'source_id',x->>'target_group' having count(*)>1)
    or exists(select 1 from jsonb_array_elements(p_data->'items') j(x) group by x->>'source_id' having count(distinct x->>'provider_type')>1)
    then return jsonb_build_object('status','invalid_snapshot');end if;
-   if p_data ? 'scan_report' and (jsonb_typeof(p_data->'scan_report') is distinct from 'object' or
-      (select count(*) from jsonb_object_keys(p_data->'scan_report'))<>6 or
-      exists(select 1 from jsonb_each(p_data->'scan_report') j(k,v) where k not in ('book_rows','history_rows','deleted_history','review_book','review_history','unknown_history_dates') or jsonb_typeof(v)<>'number' or v::text !~ '^(0|[1-9][0-9]{0,4})$')) then
-      return jsonb_build_object('status','invalid_scan_report');end if;
+   if p_data ? 'scan_report' then
+     if jsonb_typeof(p_data->'scan_report') is distinct from 'object' then return jsonb_build_object('status','invalid_scan_report');end if;
+     if (select count(*) from jsonb_object_keys(p_data->'scan_report'))<>6 or
+        exists(select 1 from jsonb_each(p_data->'scan_report') j(k,val) where j.k not in ('book_rows','history_rows','deleted_history','review_book','review_history','unknown_history_dates') or jsonb_typeof(j.val)<>'number' or j.val::text !~ '^(0|[1-9][0-9]{0,4})$') then
+        return jsonb_build_object('status','invalid_scan_report');end if;
+   end if;
    insert into lsp_universal_private.kp_import_job(owner_id,target_scope,source_scope,device_id,scan_report) values(u,tgt,src,p_device,coalesce(p_data->'scan_report','{}'::jsonb)) returning * into job;
    insert into lsp_universal_private.kp_import_item(owner_id,source_id,target_group,provider_type,last_seen)
    select u,x->>'source_id',x->>'target_group',x->>'provider_type',(x->>'last_seen')::bigint from jsonb_array_elements(p_data->'items') j(x);
