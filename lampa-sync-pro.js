@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.2.7';
+  var VERSION = '0.2.8';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -1881,14 +1881,27 @@ function createEpisodeViewV1(){
   var episodeViewCore=createEpisodeViewV1();
   // Metadata verification is read-only and fenced to the current Sync account.
   // Provider IDs are never silently interpreted as TMDB IDs.
-  function episodeTmdb(path){
+  function episodeTmdb(path,diagnostic){
     var owner=state.userId,device=state.deviceId,api=L.Api&&L.Api.sources&&L.Api.sources.tmdb;
-    return new Promise(function(resolve){
-      if(STOPPED||!loaded||!state.auth||!owner||!device||!api||typeof api.get!=='function')return resolve(null);
-      var settled=false,t=setTimeout(function(){finish(null);},12000);
-      function finish(r){if(settled)return;settled=true;clearTimeout(t);
-        resolve(!STOPPED&&state.auth&&state.userId===owner&&state.deviceId===device&&r&&typeof r==='object'?r:null);}
-      try{api.get(path,{},finish,function(){finish(null);});}catch(ignore){finish(null);}
+    return new Promise(function(resolve,reject){
+      function fail(code){if(diagnostic===true)reject(Error(code));else resolve(null);}
+      if(STOPPED||!loaded||!state.auth||!owner||!device)return fail('scope_changed');
+      if(!api||typeof api.get!=='function')return fail('tmdb_unavailable');
+      var settled=false,t=setTimeout(function(){finish(null,'tmdb_timeout');},12000);
+      function classify(r){
+        var v=Number(r&&r.status),code=Number(r&&r.status_code);
+        if(v===429||code===25)return 'tmdb_rate_limited';
+        if(v===401||v===403||code===7||code===10||code===14||code===17)return 'tmdb_auth_rejected';
+        if(v===0&&r&&typeof r.status!=='undefined')return 'tmdb_network_unavailable';
+        if(v>=400||r&&r.success===false)return 'tmdb_http_error';
+        return 'tmdb_failed';
+      }
+      function finish(r,reason){if(settled)return;settled=true;clearTimeout(t);
+        if(STOPPED||!state.auth||state.userId!==owner||state.deviceId!==device)return fail('scope_changed');
+        if(!r||typeof r!=='object'||Array.isArray(r)||r.success===false||Number(r.status)>=400)return fail(reason||classify(r));
+        resolve(r);
+      }
+      try{api.get(path,{},function(r){finish(r);},function(e){finish(null,classify(e));});}catch(ignore){finish(null,'tmdb_failed');}
     });
   }
   async function verifyKinoPubCard(media,imdb){
@@ -3444,24 +3457,35 @@ function createReadAdapters(){
    if(version===null||!Array.isArray(r.bookmarks)||r.bookmarks.length>10000)fail("cub_dump_invalid");
    return {version,rows:r.bookmarks};
  }
- function targetReadback(raw,mediaKey,group,expected){
+ function targetReadback(raw,mediaKey,group,expected,options){
    const m=typeof mediaKey==="string"&&mediaKey.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
    if(!m||!["book","wath","history","like"].includes(group))return {state:"unknown"};
    let d;try{d=cubDump(raw);}catch(_){return {state:"unknown"};}
    let matches=0;
-   const conflict=reason=>({state:"conflict",version:d.version,reason});
+   const conflict=(reason,detail)=>({state:"conflict",version:d.version,reason,...(detail?{detail}:{} )});
    const norm=x=>typeof x==="string"?x.normalize("NFKC").toLowerCase().replace(/ё/g,"е").replace(/[^\p{L}\p{N}]/gu,""):"";
-   const legacy=group==="history"&&obj(expected)&&String(expected.id)===m[2]&&expected.source==="tmdb";
+   const legacy=(group==="history"||group==="book"&&options&&options.legacyBook===true)&&obj(expected)&&String(expected.id)===m[2]&&expected.source==="tmdb";
    const tv=m[1]==="tv",orig=tv?"original_name":"original_title",local=tv?"name":"title",date=tv?"first_air_date":"release_date";
-   function legacyMatches(card){
-     if(!legacy||!obj(card)||![undefined,null,"","tmdb","cub"].includes(card.source))return false;
+   function legacyDetail(card){
+     if(!legacy||!obj(card)||![undefined,null,"","tmdb","cub"].includes(card.source))return "readback_conflict_legacy";
      const other=tv?"original_title":"original_name",otherDate=tv?"release_date":"first_air_date";
-     if(card[other]||card[otherDate]||card.media_type&&card.media_type!==m[1]||card.type&&["movie","tv"].includes(card.type)&&card.type!==m[1])return false;
+     if(card[other]||card[otherDate]||card.media_type&&card.media_type!==m[1]||card.type&&["movie","tv"].includes(card.type)&&card.type!==m[1])return "readback_conflict_legacy_kind";
      const year=String(card[date]||"").slice(0,4),wanted=String(expected[date]||"").slice(0,4);
-     if(!/^(19|20)\d{2}$/.test(year)||year!==wanted)return false;
-     const oldOriginal=norm(card[orig]),wantedOriginal=norm(expected[orig]);
-     if(oldOriginal)return !!wantedOriginal&&oldOriginal===wantedOriginal;
-     return ["tmdb","cub"].includes(card.source)&&norm(card[local]).length>=3&&norm(card[local])===norm(expected[local]);
+     const oldOriginal=norm(card[orig]),wantedOriginal=norm(expected[orig]),oldLocal=norm(card[local]),wantedLocal=norm(expected[local]);
+     const exactOriginal=oldOriginal.length>=3&&oldOriginal===wantedOriginal;
+     const exactLocal=oldLocal.length>=3&&oldLocal===wantedLocal;
+     const known=["tmdb","cub"].includes(card.source);
+     if(!/^(18|19|20)\d{2}$/.test(year)||! /^(18|19|20)\d{2}$/.test(wanted)){
+       // Only an explicitly typed known namespace plus two distinct exact
+       // titles can recover a missing date. Never assume a date for unknown source.
+       if(!card[date]&&known&&exactOriginal&&exactLocal&&wantedOriginal!==wantedLocal&&
+         (card.media_type===m[1]||card.type===m[1]))return "";
+       return "readback_conflict_legacy_year_missing";
+     }
+     if(year!==wanted)return "readback_conflict_legacy_year";
+     if(oldOriginal)return exactOriginal?"":"readback_conflict_legacy_original";
+     if(known&&exactLocal)return "";
+     return oldLocal?"readback_conflict_legacy_local":"readback_conflict_legacy_title_missing";
    }
    for(const row of d.rows){
      if(!obj(row)||typeof row.type!=="string"||!row.type||!["string","number"].includes(typeof row.card_id)||!String(row.card_id).trim())return {state:"unknown"};
@@ -3478,8 +3502,10 @@ function createReadAdapters(){
      if(kind&&kind!==m[1])return conflict("readback_conflict_type");
      if(!["tmdb","cub"].includes(card.source)){
        if(![undefined,null,""].includes(card.source))return conflict("readback_conflict_source");
-       if(!legacyMatches(card))return conflict("readback_conflict_legacy");
-     }else if(kind!==m[1]&&!legacyMatches(card))return conflict("readback_conflict_type");
+       const why=legacyDetail(card);if(why)return conflict("readback_conflict_legacy",why);
+     }else if(kind!==m[1]){
+       const why=legacyDetail(card);if(why)return conflict("readback_conflict_type",why);
+     }
      if(legacy&&(card.media_type&&card.media_type!==m[1]||card.type&&["movie","tv"].includes(card.type)&&card.type!==m[1]))return conflict("readback_conflict_type");
      if(row.type===group)matches++;
    }
@@ -3521,7 +3547,7 @@ function createExecutor(readback){
    for(const k of ["poster_path","backdrop_path"]){if(typeof card[k]==="string"&&/^\/[A-Za-z0-9_.-]{1,200}$/.test(card[k]))out[k]=card[k];}
    return out;
  }
- async function deliver({queue,cub,context,binding,card,media,group="book",worker,enabled=false,capabilityVerified=false,legacyHistoryVerified=false}){
+ async function deliver({queue,cub,context,binding,card,media,group="book",worker,enabled=false,capabilityVerified=false,legacyHistoryVerified=false,legacyBookVerified=false}){
    // Isolated pilot only. Actual caller must prove binding/mapping and validate
    // the capabilities on this profile. No automatic history or reverse writer.
    if(enabled!==true||capabilityVerified!==true||(group!=="book"&&!(group==="history"&&legacyHistoryVerified===true)))return {status:"disabled",posted:false};
@@ -3547,7 +3573,7 @@ function createExecutor(readback){
      if(!same())throw Error("scope_changed");
      let raw;try{raw=await cub.dump();}catch(e){if(!same())throw Error("scope_changed");return {state:"unknown",reason:e&&e.message==="cub_read_timeout"?"readback_timeout":"readback_dump_failed"};}
      if(!same())throw Error("scope_changed");
-     return readback(raw,media,group,safe);
+     return readback(raw,media,group,safe,legacyBookVerified?{legacyBook:true}:undefined);
    }
    function validRevision(v){return Number.isSafeInteger(v)&&v>=0;}
    try{
@@ -3557,7 +3583,7 @@ function createExecutor(readback){
      fence=claim.fence;
      const before=await observe();
      if(!["present","absent"].includes(before.state)||!validRevision(before.version)){
-       const reason=before.state==="conflict"?(group==="history"&&before.reason?before.reason:"readback_conflict"):before.reason||
+       const reason=before.state==="conflict"?(group==="history"||legacyBookVerified?before.detail||before.reason||"readback_conflict":"readback_conflict"):before.reason||
          (["present","absent"].includes(before.state)?"readback_revision_invalid":"readback_unknown");
        let deferred=false;
        if(group==="history"){
@@ -3623,7 +3649,7 @@ function createMetadataResolver(){
     if(!original||original.length<3||!aliases.length||aliases.length>4)return fail('source_title_missing');
     const queries=[detail.originalTitle.trim(),...aliases].filter((x,i,a)=>a.findIndex(y=>norm(y)===norm(x))===i);
     if(queries.length>4)return fail('search_limit');
-    const hits=new Map();
+    const hits=new Map(),alternate=new Map();
     let originalHit=false,aliasHit=false;
     const kind=item.kind;
     for(const q of queries){
@@ -3641,7 +3667,11 @@ function createMetadataResolver(){
           if(!id||seen.has(id))return fail('search_duplicate_or_invalid_id');
           seen.add(id);received++;
           if((row.source&&row.source!=="tmdb")||(row.media_type&&row.media_type!==kind))continue;
-          if(yearOf(row,kind)!==item.year||origOf(row,kind)!==original)continue;
+          if(yearOf(row,kind)!==item.year)continue;
+          if(origOf(row,kind)!==original){
+            if(allowAliasRecovery&&localized.includes(localOf(row,kind)))alternate.set(id,row);
+            continue;
+          }
           hits.set(id,row);matched.add(id);
         }
       }
@@ -3651,11 +3681,12 @@ function createMetadataResolver(){
       else if(matched.size===1)aliasHit=true;
     }
     if(!valid())return fail("scope_changed");
-    if(hits.size===0)return fail("original_not_found");
-    if(hits.size!==1)return fail("multiple_exact_matches");
-    const [id,hit]=[...hits][0];
+    const alternateRecovery=allowAliasRecovery&&hits.size===0&&alternate.size===1;
+    if(hits.size===0&&!alternateRecovery)return fail(alternate.size>1?"multiple_exact_matches":"original_not_found");
+    if(hits.size>1||allowAliasRecovery&&hits.size===1&&[...alternate.keys()].some(id=>!hits.has(id)))return fail("multiple_exact_matches");
+    const [id,hit]=[...(alternateRecovery?alternate:hits)][0];
     const full=await get(kind+"/"+id+"?append_to_response=external_ids,credits,alternative_titles,translations","ru-RU");
-    if(!valid()||!full||cardId(full)!==id||yearOf(full,kind)!==item.year||origOf(full,kind)!==original||
+    if(!valid()||!full||cardId(full)!==id||yearOf(full,kind)!==item.year||!alternateRecovery&&origOf(full,kind)!==original||
         (full.source&&full.source!=="tmdb")||(full.media_type&&full.media_type!==kind))return fail("details_disagree");
     // Search and details must agree on original title and year. The local
     // title is a separate check, not just another spelling of the original.
@@ -3670,6 +3701,10 @@ function createMetadataResolver(){
       if(x&&x.iso_639_1==="ru"&&x.data)names.push(norm(kind==="movie"?x.data.title:x.data.name));
     });
     const localMatch=localized.some(x=>names.includes(x));
+    const altOriginal=[];
+    if(alt){const a=kind==="movie"?alt.titles:alt.results;if(Array.isArray(a))a.forEach(x=>{if(x)altOriginal.push(norm(x.title));});}
+    if(Array.isArray(translations))translations.forEach(x=>{if(x&&x.data)altOriginal.push(norm(kind==="movie"?x.data.title:x.data.name));});
+    if(alternateRecovery&&(!localMatch||!altOriginal.includes(original)))return fail("original_not_found");
     const directors=Array.isArray(detail.directors)?detail.directors.map(norm).filter(Boolean):[];
     const crew=full.credits&&Array.isArray(full.credits.crew)?full.credits.crew.filter(x=>x&&x.job==="Director").flatMap(x=>[norm(x.name),norm(x.original_name)]).filter(Boolean):[];
     const directorMatch=directors.some(x=>crew.includes(x));
@@ -3678,12 +3713,19 @@ function createMetadataResolver(){
     // Reject contradictory independent metadata rather than falling back.
     const comparable=directors.some(d=>script(d)&&crew.some(n=>script(n)===script(d)));
     if(comparable&&!directorMatch)return fail("director_conflict");
-    if(durationKnown&&!runtimeMatch)return fail("runtime_conflict");
+    // A modest cut/version difference is not an identity contradiction when
+    // both exact titles, exact year/type and the director independently agree.
+    const cutMatch=allowAliasRecovery&&directorMatch&&localMatch&&!alternateRecovery&&(originalHit||aliasHit)&&durationKnown&&Math.abs(detail.runtime-full.runtime)<=Math.min(20,Math.max(3,Math.floor(full.runtime*.15)));
+    if(durationKnown&&!runtimeMatch&&!cutMatch)return fail("runtime_conflict");
     // When a local search alias is not indexed, exact localized metadata
     // on the full card plus a matching duration can corroborate the unique
     // original-title search. An incomplete search or conflicting ID still fails.
+    if(alternateRecovery){
+      if(!directorMatch&&!runtimeMatch)return fail("corroboration_missing");
+      return {card:full,kind:kind,media:"tmdb:"+kind+":"+id,method:"verified_alternate_title"};
+    }
     if(!originalHit&&!(allowAliasRecovery&&aliasHit&&localMatch&&(runtimeMatch||directorMatch)))return fail("original_not_found");
-    if(!(localMatch&&(aliasHit||runtimeMatch))&&!(directorMatch&&runtimeMatch))return fail("corroboration_missing");
+    if(!(localMatch&&(aliasHit||runtimeMatch||cutMatch))&&!(directorMatch&&runtimeMatch))return fail("corroboration_missing");
     return {card:full,kind:kind,media:"tmdb:"+kind+":"+id,method:localMatch&&aliasHit?"original_local_year":localMatch&&runtimeMatch?"original_local_runtime":"original_director_runtime"};
   }
   return Object.freeze({resolve,enrichHistoryItem});
@@ -3780,7 +3822,7 @@ function createMetadataResolver(){
       var exact=await tmdb(c,item.kind+'/'+first.card.id+'?append_to_response=external_ids');
       var full=canon(exact,item.kind),actual=exact.external_ids&&exact.external_ids.imdb_id;
       var date=full&&(full.card.release_date||full.card.first_air_date);
-      if(!full||full.media!==first.media||actual!==ext||!item.year||String(date).slice(0,4)!==item.year||
+      if(!full||full.media!==first.media||actual!==ext||(!item.year&&!historyOnly)||(item.year&&String(date).slice(0,4)!==item.year)||
           !validate())return {detail:detail,match:null};
       return {detail:detail,match:full,externalId:ext};
     }
@@ -4028,7 +4070,7 @@ function createHistoryObservation(){
       historyTimer=null;historyNextAt=0;
     }
     function hCancel(){
-      hClearTimer();historyRequested=false;historyScheduleState='off';
+      hClearTimer();historyRequested=false;hdWaiting=false;historyScheduleState='off';
     }
     function hSchedule(delay,reason){
       hClearTimer();
@@ -4050,6 +4092,10 @@ function createHistoryObservation(){
         return;
       }
       if(show)historyRequested=true;
+      if(kpBusy){hdWaiting=true;}
+      if(kpWaiting&&kpEnabled()&&lastImportTurn==='hd'&&!kpBusy&&(!win.document||win.document.visibilityState!=='hidden')){
+        hdWaiting=true;if(kpTimer===null)kpSchedule(1000);hSchedule(RETRY_BUSY,'waiting_busy');return;
+      }
       if(kpBusy||running||deliveryBusy||historyBusy||sourceJob||historyJob){
         hSchedule(RETRY_BUSY,'waiting_busy');
         if(show)note('Universal Sync: проверка истории поставлена в очередь');
@@ -4066,7 +4112,7 @@ function createHistoryObservation(){
       }
       var requested=historyRequested;
       historyRequested=false;hClearTimer();
-      historyAttemptAt=Date.now();historyScheduleState='running';
+      hdWaiting=false;lastImportTurn='hd';historyAttemptAt=Date.now();historyScheduleState='running';
       hCycle(c,null,requested).catch(function(e){historyBusy=false;historyStatus=errorCode(e);hSchedule(RETRY_CONTEXT,'retry_error');});
     }
     function hForeground(){
@@ -4128,7 +4174,7 @@ function createHistoryObservation(){
       try{await hCloud(c,'import_feedback',{source_id:id,reason:/^[a-z_]{1,60}$/.test(code)?code:'mapping_error'});}catch(ignore){}
     }
     async function hImportBatch(c,next){
-      var job=await hImport(c,'import_work',{batch_size:6,repair_revision:c.adapter.historyEvidenceRevision===2?3:0});
+      var job=await hImport(c,'import_work',{batch_size:kpEnabled()?3:6,repair_revision:c.adapter.historyEvidenceRevision===2?4:0});
       if(!job||job.phase!=='running')return;
       var deadline=Date.now()+90000;
       for(var i=0;i<job.work.length&&Date.now()<deadline;i++){
@@ -4205,17 +4251,21 @@ function createHistoryObservation(){
       var jobs=await hCloud(c,'work');
       if(jobs.status!=='work'||!Array.isArray(jobs.items))throw Error('history_work_failed');
       var processed=0,rotate=[],blocked=false,deadline=Date.now()+90000;
-      var max=hImportActive()?6:3;
+      var max=hImportActive()&&!kpEnabled()?6:3;
       for(var n=0;n<Math.min(100,jobs.items.length)&&processed<max&&Date.now()<deadline;n++){
         try{
         var j=jobs.items[n],m=j&&typeof j.media_key==='string'&&j.media_key.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
         if(!m||!hContext(c))continue;
         if(j.state==='uncertain'||j.state==='attempted'){
           processed++;
-          var old=await freshCub(c),r=cubReader.targetReadback(old,j.media_key,'history');
+          var canonical=canon(await tmdb(c,m[1]+'/'+m[2]+'?append_to_response=external_ids'),m[1]);
+          var old=await freshCub(c),r=cubReader.targetReadback(old,j.media_key,'history',canonical&&canonical.media===j.media_key?canonical.card:undefined);
           if(j.state==='attempted')await hCloud(c,'expire',{media:j.media_key});
-          if(r.state==='present')await hCloud(c,'reconcile',{media:j.media_key,revision:r.version,observation:'present'});
-          rotate.push(j.media_key);continue;
+          if(r.state==='present'){
+            var receipt=await hCloud(c,'reconcile',{media:j.media_key,revision:r.version,observation:'present'});
+            if(receipt.status==='confirmed')continue;
+          }
+          blocked=true;rotate.push(j.media_key);continue;
         }
         if(!hValid(c,j.source_id)){rotate.push(j.media_key);continue;}
         processed++;
@@ -4320,6 +4370,7 @@ function createHistoryObservation(){
         await hTelemetry(c,'finish',cycleResult);
         await hHealth(c);
         historyBusy=false;
+        if(kpWaiting&&kpEnabled())kpSchedule(1000);
         var delay=historyRequested?RETRY_BUSY:historyFailures?Math.min(600000,60000*Math.pow(2,Math.min(historyFailures-1,4))):hImportActive()?45000:HISTORY_INTERVAL;
         hSchedule(delay,historyRequested?'waiting_busy':historyFailures?'retry_error':'scheduled');
         if(show&&!STOPPED)hReport();
@@ -4421,7 +4472,7 @@ function createHistoryObservation(){
         Object.keys(labels).forEach(function(k){if(historyDiagnostics.reasons[k])rows.push({title:labels[k]+': '+historyDiagnostics.reasons[k]});});
         if(historyDiagnostics.skippedRows)rows.push({title:historyProof&&historyProof.safe?(historyProof.isolated?'Одна стабильная строка без HD ID изолирована; остальные записи разрешены.':'Проблемные строки изолированы по HD ID; остальные записи разрешены.'):'Неполное наблюдение: автоматическая доставка приостановлена; отдельная ручная проверка доступна.'});
       }
-      if(historyHealth){rows.push({title:'Последняя облачная сверка: '+hTime(historyHealth.last_scan)});rows.push({title:'Облачный watchdog: '+({healthy:'в норме',delivery_stalled:'доставка CUB задерживается',overdue:'пропущен срок',paused:'пауза',no_baseline:'нет базовой сверки',unknown:'ожидание'}[historyHealth.watchdog]||historyHealth.watchdog)});rows.push({title:'Ошибок подряд: '+(historyHealth.failures||0)});if(Number.isSafeInteger(historyHealth.waiting_mapping))rows.push({title:'Облачные кандидаты: '+historyHealth.waiting_mapping});if(Number.isSafeInteger(historyHealth.review_pending))rows.push({title:'Облачные записи для проверки: '+historyHealth.review_pending});if(Number.isSafeInteger(historyHealth.delivery_deferred))rows.push({title:'Доставка CUB: отложено '+historyHealth.delivery_deferred+' · очередь '+historyHealth.delivery_waiting});if(historyHealth.delivery_reasons)rows.push({title:'Причины отсрочки CUB: '+Object.keys(historyHealth.delivery_reasons).map(function(k){return k+': '+historyHealth.delivery_reasons[k];}).join(', ')});}
+      if(historyHealth){rows.push({title:'Последняя облачная сверка: '+hTime(historyHealth.last_scan)});rows.push({title:'Облачный watchdog: '+({healthy:'в норме',delivery_stalled:'доставка CUB задерживается',overdue:'пропущен срок',paused:'пауза',no_baseline:'нет базовой сверки',unknown:'ожидание'}[historyHealth.watchdog]||historyHealth.watchdog)});rows.push({title:'Ошибок подряд: '+(historyHealth.failures||0)});if(Number.isSafeInteger(historyHealth.waiting_mapping))rows.push({title:'Облачные кандидаты: '+historyHealth.waiting_mapping});if(Number.isSafeInteger(historyHealth.review_pending))rows.push({title:'Облачные записи для проверки: '+historyHealth.review_pending});if(Number.isSafeInteger(historyHealth.delivery_deferred))rows.push({title:'Доставка CUB: отложено '+historyHealth.delivery_deferred+' · очередь '+historyHealth.delivery_waiting});if(historyHealth.delivery_reasons)rows.push({title:'Причины отсрочки CUB: '+Object.keys(historyHealth.delivery_reasons).map(function(k){return k+': '+historyHealth.delivery_reasons[k];}).join(', ')});if(historyHealth.last_delivery)rows.push({title:'Последняя доставка HDRezka: '+hTime(Date.parse(historyHealth.last_delivery))});if(historyHealth.next_retry)rows.push({title:'Ближайшая повторная доставка HDRezka: '+hTime(Date.parse(historyHealth.next_retry))});}
       if(historyProof){if(historyProof.burst||historyProof.gap)rows.push({title:'Большой пакет / долгий простой: новые карточки сохранены для проверки, без автоимпорта'});rows.push({title:'Облачная сверка: '+historyProof.scan_no+' · '+(historyProof.safe?(historyProof.isolated?'стабильная изоляция':'идентификаторы учтены'):'требуется стабильная сверка')});rows.push({title:'Кандидатов по изменению списка: '+historyProof.eligible.length});rows.push({title:'Сезоны/серии сохранены отдельно; точное время просмотра не подменяется.'});}
       var job=c&&hImportCurrent(c);
       if(job){
@@ -4626,20 +4677,22 @@ function createKinoImportPlan(){
  }
  function proof(item,detail,found,full){
    var k=detailKind(item,detail),ext=detail&&imdb(detail.imdb);
-   if(!k||!ext||! /^(18|19|20)\d{2}$/.test(String(detail.year||'')))return null;
+   const year=String(detail&&detail.year||'');
+   if(!k||!ext||year&&! /^(18|19|20)\d{2}$/.test(year))return null;
    if(!found||!Array.isArray(found.movie_results)||!Array.isArray(found.tv_results))return null;
    var candidates=found.movie_results.map(function(c){return {kind:'movie',card:c};}).concat(found.tv_results.map(function(c){return {kind:'tv',card:c};}));
    if(candidates.length!==1||candidates[0].kind!==k||!full||String(full.id)!==String(candidates[0].card.id)||! /^[1-9]\d{0,11}$/.test(String(full.id))||
      (full.media_type&&full.media_type!==k)||imdb(full.external_ids&&full.external_ids.imdb_id)!==ext||
-     String(full[k==='tv'?'first_air_date':'release_date']||'').slice(0,4)!==String(detail.year))return null;
+     (year&&String(full[k==='tv'?'first_air_date':'release_date']||'').slice(0,4)!==year))return null;
    return {media:'tmdb:'+k+':'+full.id,external_id:ext,kind:k,card:Object.assign({},full,{source:'tmdb'})};
  }
  return Object.freeze({plan:plan,prepare:prepare,kind:kind,detailKind:detailKind,imdb:imdb,proof:proof});
 }
     /* KINOPUB_IMPORT_BEGIN */
     var kpPlan=createKinoImportPlan(),kpBusy=false,kpScanning=false,kpTimer=null,kpLast='off',kpEnabledKey='lsp_kp_import_v1_enabled';
+    var hdWaiting=false,kpWaiting=false,lastImportTurn='',kpLastAttempt=0,kpLastFinish=0;
     function kpEnabled(){try{return win.localStorage.getItem(kpEnabledKey)==='1';}catch(ignore){return false;}}
-    function kpEnable(on){try{if(on)win.localStorage.setItem(kpEnabledKey,'1');else win.localStorage.removeItem(kpEnabledKey);}catch(ignore){}}
+    function kpEnable(on){if(!on)kpWaiting=false;try{if(on)win.localStorage.setItem(kpEnabledKey,'1');else win.localStorage.removeItem(kpEnabledKey);}catch(ignore){}}
     function kpCancel(){if(kpTimer!==null)clearTimeout(kpTimer);kpTimer=null;}
     function kpSchedule(delay){kpCancel();if(!STOPPED&&kpEnabled())kpTimer=setTimeout(function(){kpTimer=null;kpRun();},delay||45000);}
     function kpContext(){
@@ -4678,7 +4731,7 @@ function createKinoImportPlan(){
       if(!kpSame(c))throw Error('scope_changed');return r;
     }
     async function kpTMDB(c,path){
-      var r=await episodeTmdb(path);if(!kpSame(c))throw Error('scope_changed');if(!r)throw Error('tmdb_failed');return r;
+      var r=await episodeTmdb(path,true);if(!kpSame(c))throw Error('scope_changed');if(!r)throw Error('tmdb_failed');return r;
     }
     function kpItemData(j,extra){return Object.assign({source_id:j.source_id,group:j.target_group,media:j.media_key},extra||{});}
     async function kpFeedback(c,j,code){
@@ -4705,33 +4758,43 @@ function createKinoImportPlan(){
       if(!parts)return kpFeedback(c,j,'mapping_conflict');
       var fullCard=await kpTMDB(c,parts[1]+'/'+parts[2]+'?append_to_response=external_ids'),card=cubExecutor.sanitize(Object.assign({},fullCard,{source:'tmdb'}),j.media_key);
       if(!card||kpPlan.imdb(fullCard.external_ids&&fullCard.external_ids.imdb_id)!==j.external_id)return kpFeedback(c,j,'mapping_conflict');
-      var raw=await kpDump(c),before=cubReader.targetReadback(raw,j.media_key,j.target_group,card);
+      var raw=await kpDump(c),before=cubReader.targetReadback(raw,j.media_key,j.target_group,card,{legacyBook:true});
       if(before.state==='present'&&Number.isSafeInteger(before.version)){
         var seen=await kpRpc(c,'present',kpItemData(j,{revision:before.version,observation:'present'}));kpLast=seen.status;
         if(seen.status==='uncertain')await kpFeedback(c,j,'readback_required');return;
       }
       if(j.state==='uncertain'){await kpFeedback(c,j,'readback_required');return;}
-      if(before.state!=='absent'||!Number.isSafeInteger(before.version))return kpFeedback(c,j,before.state==='conflict'?'readback_conflict':'readback_unknown');
+      if(before.state!=='absent'||!Number.isSafeInteger(before.version))return kpFeedback(c,j,before.state==='conflict'?(before.detail||before.reason||'readback_conflict'):'readback_unknown');
       function current(){return kpEnabled()&&kpSame(c)?{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile,sessionEpoch:c.sourceSession}:null;}
-      var result=await cubExecutor.deliver({enabled:true,capabilityVerified:true,legacyHistoryVerified:true,group:j.target_group,media:j.media_key,card:card,worker:c.device,
+      var result=await cubExecutor.deliver({enabled:true,capabilityVerified:true,legacyHistoryVerified:true,group:j.target_group,media:j.media_key,card:card,worker:c.device,legacyBookVerified:true,
         binding:{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile},context:current,
-        queue:function(a){if(!current())throw Error('scope_changed');return kpRpc(c,a.action,kpItemData(j,{fence:a.fence,revision:a.revision,observation:a.observation}));},
+        queue:async function(a){if(!current())throw Error('scope_changed');var q=await kpRpc(c,a.action,kpItemData(j,{fence:a.fence,revision:a.revision,observation:a.observation}));
+          if(a.action==='arm'&&q.status==='attempted'&&(!q.lease_until||Date.parse(q.lease_until)-Date.now()<10000))throw Error('lease_expired');return q;},
         cub:{dump:function(){if(!current())throw Error('scope_changed');return kpDump(c);},
           add:function(payload){if(!current())throw Error('scope_changed');return bounded(L.Account.Api.load('bookmarks/add',{},payload),10000,'cub_post_timeout');}}});
       kpLast=result.status;
       if(result.status==='confirmed'&&kpSame(c)&&L.Account.Bookmarks&&typeof L.Account.Bookmarks.update==='function')try{L.Account.Bookmarks.update();}catch(ignore){}
-      if(!['confirmed','suppressed'].includes(result.status))await kpFeedback(c,j,result.reason&&result.reason.indexOf('readback_conflict')===0?'readback_conflict':result.status);
+      if(!['confirmed','suppressed'].includes(result.status))await kpFeedback(c,j,result.reason||result.status);
     }
     function kpOutstanding(r){
       var c=r&&r.counts||{},n=0;['book','history'].forEach(function(g){var x=c[g]||{};n+=Number(x.mapping||0)+Number(x.ready||0)+Number(x.uncertain||0);});return n;
     }
     async function kpRun(){
       if(STOPPED||!kpEnabled())return;
-      if(kpBusy||kpScanning||running||deliveryBusy||historyBusy||sourceJob||historyJob||win.document&&win.document.visibilityState==='hidden'){kpSchedule(15000);return;}
-      kpBusy=true;
+      if(win.document&&win.document.visibilityState==='hidden'){kpWaiting=false;kpSchedule(15000);return;}
+      if(historyBusy||historyJob)kpWaiting=true;
+      if(hdWaiting&&hConfigured()&&lastImportTurn==='kp'&&!historyBusy&&!historyJob){
+        kpWaiting=true;if(historyTimer===null)hSchedule(1000,'waiting_busy');kpSchedule(15000);return;
+      }
+      if(kpBusy||kpScanning||running||deliveryBusy||historyBusy||sourceJob||historyJob){kpSchedule(15000);return;}
+      kpWaiting=false;lastImportTurn='kp';kpBusy=true;kpLastAttempt=Date.now();
       try{
-        var c=await kpOpen(),r=await kpRpc(c,'work');
-        if(r.status!=='import_status'||r.phase!=='running'){kpLast=r.status;kpEnable(false);return;}
+        var c=await kpOpen(),r=await kpRpc(c,'work',{repair_revision:4});
+        if(r.status!=='import_status'||r.phase!=='running'){
+          kpLast=r.status;
+          if(r.status==='import_none'||r.status==='import_status'&&r.phase==='paused')kpEnable(false);
+          return;
+        }
         if(!Array.isArray(r.work)||r.work.length>3)throw Error('invalid_work');
         for(var i=0;i<r.work.length&&kpEnabled()&&kpSame(c);i++){
           try{await kpProcess(c,r.work[i]);}catch(e){if(kpSame(c))await kpFeedback(c,r.work[i],errorCode(e));else throw e;}
@@ -4739,7 +4802,7 @@ function createKinoImportPlan(){
         r=await kpRpc(c,'status');
         if(r.status==='import_status'&&!kpOutstanding(r)){kpLast='completed';kpEnable(false);}
       }catch(e){kpLast=errorCode(e);}
-      finally{kpBusy=false;kpSchedule(45000);}
+      finally{kpLastFinish=Date.now();kpBusy=false;if(hdWaiting&&hConfigured())hSchedule(1000,'waiting_busy');kpSchedule(45000);}
     }
     async function kpPrepare(){
       if(kpScanning||kpBusy)return;
@@ -4789,10 +4852,11 @@ function createKinoImportPlan(){
       finally{kpScanning=false;}
     }
     function kpShow(c,r){
-      var rows=[{title:'KinoPub → CUB · '+kpLast},{title:'Без удаления, без обратной записи и таймкодов'}];
+      var rows=[{title:'KinoPub → CUB · '+kpLast},{title:'Без удаления, без обратной записи и таймкодов'},{title:'Последняя попытка: '+hTime(kpLastAttempt)+' · завершение: '+hTime(kpLastFinish)}];
       if(r.status==='import_none')rows.push({title:'Считать все папки и историю',action:'prepare'});
       else if(r.status==='import_status'){
         var s=r.scan_report||{};
+        if(r.progress)rows.push({title:'Последняя подтверждённая карточка: '+hTime(Date.parse(r.progress.last_success||''))+' · отложено '+(r.progress.deferred||0)+' · без подтверждения '+(r.progress.uncertain||0)});
         if(Object.prototype.hasOwnProperty.call(s,'history_rows'))rows.push({title:'Исходные строки: '+s.book_rows+' / '+s.history_rows+' · требуют проверки '+(s.review_book+s.review_history)+' · удалённые '+s.deleted_history});
         ['book','history'].forEach(function(g){
           var q=r.counts&&r.counts[g]||{},sum=Object.keys(q).reduce(function(n,k){return n+Number(q[k]||0);},0);
@@ -4800,6 +4864,7 @@ function createKinoImportPlan(){
         });
         if(kpOutstanding(r))rows.push({title:r.phase==='paused'?'Продолжить импорт':'Приостановить импорт',action:r.phase==='paused'?'resume':'pause'});
         if(r.review&&r.review.length)r.review.forEach(function(x){rows.push({title:'ID '+x.source_id+' · '+x.reason});});
+        if(r.progress&&r.progress.next_retry)rows.push({title:'Следующая отложенная проверка: '+hTime(Date.parse(r.progress.next_retry))});
       }else rows.push({title:'Статус: '+r.status});
       L.Select.show({title:'Одноразовый импорт KinoPub',items:rows,onSelect:async function(x){
         if(!x||!x.action)return;if(x.action==='prepare')return kpPrepare();

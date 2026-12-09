@@ -53,12 +53,13 @@ function createKinoImportPlan(){
  }
  function proof(item,detail,found,full){
    var k=detailKind(item,detail),ext=detail&&imdb(detail.imdb);
-   if(!k||!ext||! /^(18|19|20)\d{2}$/.test(String(detail.year||'')))return null;
+   const year=String(detail&&detail.year||'');
+   if(!k||!ext||year&&! /^(18|19|20)\d{2}$/.test(year))return null;
    if(!found||!Array.isArray(found.movie_results)||!Array.isArray(found.tv_results))return null;
    var candidates=found.movie_results.map(function(c){return {kind:'movie',card:c};}).concat(found.tv_results.map(function(c){return {kind:'tv',card:c};}));
    if(candidates.length!==1||candidates[0].kind!==k||!full||String(full.id)!==String(candidates[0].card.id)||! /^[1-9]\d{0,11}$/.test(String(full.id))||
      (full.media_type&&full.media_type!==k)||imdb(full.external_ids&&full.external_ids.imdb_id)!==ext||
-     String(full[k==='tv'?'first_air_date':'release_date']||'').slice(0,4)!==String(detail.year))return null;
+     (year&&String(full[k==='tv'?'first_air_date':'release_date']||'').slice(0,4)!==year))return null;
    return {media:'tmdb:'+k+':'+full.id,external_id:ext,kind:k,card:Object.assign({},full,{source:'tmdb'})};
  }
  return Object.freeze({plan:plan,prepare:prepare,kind:kind,detailKind:detailKind,imdb:imdb,proof:proof});

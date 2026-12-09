@@ -241,3 +241,8 @@ jobs:
         run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/kinopub_card_membership_v027.sql
       - name: KinoPub nullable date and durable scan accounting regression
         run: psql -v ON_ERROR_STOP=1 -f tests/kinopub_card_membership_v027.sql
+
+      - name: Independent import health and one-time recovery schema
+        run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/import_recovery_v028.sql
+      - name: Independent import health and gated recovery regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/import_recovery_v028.sql

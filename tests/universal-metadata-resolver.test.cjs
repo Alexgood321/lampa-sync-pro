@@ -58,3 +58,17 @@ test('unindexed original query requires exact alias plus independent corroborati
  const r=await core.resolve(item,{...detail,runtime:100},get,()=>true,undefined,true);
  assert.equal(r.media,'tmdb:movie:100');
 });
+
+test('history-only exact alternate original title plus independent director identifies otherwise missed work',async()=>{
+ const candidate={...card,original_title:'Canonical Original'};
+ const get=async p=>p.startsWith('search/')?{page:1,total_pages:1,total_results:1,results:[candidate]}:{...candidate,alternative_titles:{titles:[{iso_3166_1:'US',title:'Original Film'}]},credits:{crew:[{job:'Director',name:'Person'}]}};
+ assert.equal((await core.resolve(item,{...detail,directors:['Person']},get,()=>true,undefined,true)).method,'verified_alternate_title');
+ assert.equal(await core.resolve(item,detail,get,()=>true,undefined,true),null);
+ assert.equal(await core.resolve(item,{...detail,directors:['Other']},get,()=>true,undefined,true),null);
+});
+test('modest runtime variance needs exact bilingual metadata and exact director',async()=>{
+ const get=async p=>p.startsWith('search/')?{page:1,total_pages:1,total_results:1,results:[card]}:{...card,runtime:100,credits:{crew:[{job:'Director',name:'Person'}]}};
+ assert.equal((await core.resolve(item,{...detail,directors:['Person'],runtime:110},get,()=>true,undefined,true)).media,'tmdb:movie:100');
+ assert.equal(await core.resolve(item,{...detail,runtime:110},get,()=>true,undefined,true),null);
+ assert.equal(await core.resolve(item,{...detail,directors:['Person'],runtime:140},get,()=>true,undefined,true),null);
+});

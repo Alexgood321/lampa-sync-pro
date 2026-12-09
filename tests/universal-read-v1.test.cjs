@@ -106,3 +106,15 @@ test('card-only scan reads both pages twice, verifies 88 raw rows and rejects se
  const r=await core.kinoPubRead({...opts,get:make()});assert.equal(r.history.length,88);assert.equal(r.requests,8);
  await assert.rejects(()=>core.kinoPubRead({...opts,get:make(true)}),/scan_changed/);
 });
+
+test('legacy diagnostic differentiates absent date, wrong date and wrong original; no source is guessed',()=>{
+ const c={id:100,source:"tmdb",original_title:"Film",title:"Фильм",release_date:"2021-01-01"};
+ const check=(data,group="history",options)=>core.targetReadback({version:10,bookmarks:[{type:group,card_id:100,data}]},"tmdb:movie:100",group,c,options);
+ assert.equal(check({id:100,original_title:"Film"}).detail,"readback_conflict_legacy_year_missing");
+ assert.equal(check({id:100,original_title:"Film",release_date:"2022-01-01"}).detail,"readback_conflict_legacy_year");
+ assert.equal(check({id:100,original_title:"Other",release_date:"2021-01-01"}).detail,"readback_conflict_legacy_original");
+ assert.equal(check({id:100,source:"tmdb",media_type:"movie",title:"Фильм",original_title:"Film"}).state,"present");
+ assert.equal(check({id:100,source:"tmdb",media_type:"movie",title:"Фильм",original_title:"Film"},"book",{legacyBook:true}).state,"present");
+ assert.equal(check({id:100,original_title:"Film",release_date:"2021-01-01"},"book",{legacyBook:true}).state,"present");
+ assert.equal(check({id:100,source:"foreign",original_title:"Film",release_date:"2021-01-01"}).state,"conflict");
+});
