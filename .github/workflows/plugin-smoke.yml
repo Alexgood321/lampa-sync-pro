@@ -220,3 +220,8 @@ jobs:
         run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/universal_history_delivery_v022.sql
       - name: History delivery backoff and fence regression
         run: psql -v ON_ERROR_STOP=1 -f tests/universal_history_delivery_v022.sql
+
+      - name: History metadata repair and bounded batch schema
+        run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/universal_history_mapping_v023.sql
+      - name: History metadata repair one-time gate and queue regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/universal_history_mapping_v023.sql
