@@ -24,3 +24,15 @@ test('embedded core parity',()=>{
  const s=fs.readFileSync(require.resolve('../adapters/kinopub-import-plan.cjs'),'utf8').replace(/\nmodule\.exports=createKinoImportPlan\(\);\s*$/,'');
  assert.ok(fs.readFileSync(require.resolve('../lampa-sync-pro.js'),'utf8').includes(s));
 });
+
+test('card-only plan preserves missing dates, deduplicates and reports excluded rows',()=>{
+ const r=core.prepare({...scan([item(1),item(1),item(2,'movie')],[{...item(1),deleted:false,lastSeen:null},{...item(1),deleted:false,lastSeen:200},{...item(3,'movie'),deleted:false,lastSeen:null},{...item(4),deleted:true},{...item(5),deleted:null,quarantined:true,reason:'deletion_marker_unknown'},{...item(2),deleted:false,lastSeen:100}]),historyMode:'cards'});
+ assert.equal(r.items.length,3);assert.equal(r.items.find(x=>x.source_id==='3').last_seen,null);
+ assert.equal(r.report.history_rows,6);assert.equal(r.report.deleted_history,1);assert.equal(r.report.review_book,1);assert.equal(r.report.review_history,2);assert.equal(r.report.unknown_history_dates,2);
+});
+test('unknown list type may be resolved only by exact authenticated detail and IMDb proof',()=>{
+ const j={source_id:'5',provider_type:'unknown'},d={id:5,type:'3D',imdb:123456,year:2022};
+ const f={tv_results:[],movie_results:[{id:77}]},full={id:77,release_date:'2022-01-01',external_ids:{imdb_id:'tt0123456'}};
+ assert.equal(core.proof(j,d,f,full).media,'tmdb:movie:77');assert.equal(core.proof(j,{...d,id:6},f,full),null);
+ assert.equal(core.proof({...j,provider_type:'serial'},d,f,full),null);
+});

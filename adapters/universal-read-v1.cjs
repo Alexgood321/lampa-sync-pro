@@ -47,6 +47,29 @@ function createReadAdapters(){
      // History.time is not yet a verified playback checkpoint or completion.
      confirmedCheckpoint:false,eventIdentity:null};
  }
+ // Card membership is different evidence from a playback checkpoint.
+ // Preserve the strict history reader for future episode/timeline ingestion.
+ function kpCardItem(row){
+   if(!obj(row)||!pos(row.id)||! /^[1-9]\d{0,11}$/.test(String(pos(row.id))))return {sourceId:null,providerType:null,quarantined:true,reason:"item_identity_missing"};
+   const t=typeof row.type==="string"&&/^[a-zA-Z0-9_-]{1,40}$/.test(row.type)?row.type.toLowerCase():"unknown";
+   return {sourceId:String(pos(row.id)),providerType:t,mediaKey:null,mappingEvidence:"pending"};
+ }
+ function kpCardHistory(row){
+   const item=kpCardItem(obj(row)?row.item:null);
+   if(item.quarantined)return {...item,deleted:null,lastSeen:null};
+   const flag=row.deleted;
+   const deleted=flag===true||flag===1||flag==="1"||flag==="true"?true:
+     flag===false||flag===0||flag==="0"||flag==="false"||!Object.prototype.hasOwnProperty.call(row,"deleted")?false:null;
+   const first=pos(row.first_seen),last=pos(row.last_seen);
+   const lastSeen=last&&last<=999999999999&&(!first||last>=first)?last:null;
+   const media=obj(row.media)?row.media:{};
+   // Missing/zero counter, first_seen, media ID and timing are not needed
+   // for membership. Unknown explicit deletion markers are quarantined.
+   return {...item,deleted,lastSeen,firstSeen:first,mediaId:pos(media.id)?String(pos(media.id)):null,
+     counter:n(row.counter),providerSeason:n(media.snumber,10000),providerEpisode:pos(media.number),
+     observedTime:n(row.time,86400),observedDuration:n(media.duration,86400),confirmedCheckpoint:false,eventIdentity:null,
+     ...(deleted===null?{quarantined:true,reason:"deletion_marker_unknown"}:{})};
+ }
  function folderList(raw){
    const r=kp(raw);if(!Array.isArray(r.items)||r.items.length>500)fail("folders_invalid");
    const seen=new Set(),out=[];
@@ -64,28 +87,36 @@ function createReadAdapters(){
  }
  async function collectPages(read,path,list,normalize,opts={}){
    const max=opts.maxPages||20, perpage=opts.perpage||50;
-   let first=null,all=[],seen=new Set();
+   let first=null,all=[],seen=new Set(),signatures=[];
    function unique(rows){return rows.map(normalize);}
    function key(x){return list==="history"?JSON.stringify([x.sourceId,x.mediaId,x.firstSeen,x.lastSeen,x.counter]):x.sourceId;}
    for(let i=1;i<=max;i++){
      const p=page(await read(path,{page:i,perpage}),list,i,opts.knownCount==null?null:opts.knownCount);
      if(!first){first=p;if(p.total>max||p.count>2000)fail("scan_limit");}
      if(first.total!==p.total||first.count!==p.count||first.size!==p.size||first.reported!==p.reported)fail("scan_changed");
-     for(const x of unique(p.rows)){const k=key(x);if(seen.has(k))fail("duplicate_page_row");seen.add(k);all.push(x);}
+     const normalized=unique(p.rows);
+     signatures.push(JSON.stringify(normalized));
+     for(const x of normalized){const k=key(x);if(!opts.cardOnly&&seen.has(k))fail("duplicate_page_row");seen.add(k);all.push(x);}
      if(i===Math.max(1,p.total)){
        if(all.length!==p.count)fail("scan_incomplete");
-       const again=page(await read(path,{page:1,perpage}),list,1,opts.knownCount==null?null:opts.knownCount);
-       if(again.total!==first.total||again.count!==first.count||again.size!==first.size||again.reported!==first.reported||
-          JSON.stringify(unique(again.rows))!==JSON.stringify(unique(first.rows)))fail("scan_changed");
+       // Card-only imports can legitimately contain multiple history rows
+       // for the same work. Re-read every page, including the final page.
+       for(let j=1;j<=(opts.cardOnly?Math.max(1,p.total):1);j++){
+         const again=page(await read(path,{page:j,perpage}),list,j,opts.knownCount==null?null:opts.knownCount);
+         if(again.total!==first.total||again.count!==first.count||again.size!==first.size||again.reported!==first.reported||
+            JSON.stringify(unique(again.rows))!==signatures[j-1])fail("scan_changed");
+       }
        return all;
      }
    }
    fail("scan_limit");
  }
- async function kinoPubRead({get,context,selectedFolders=[],history=true,maxPages=20}){
+ async function kinoPubRead({get,context,selectedFolders=[],history=true,maxPages=20,historyMode="strict"}){
    if(!Array.isArray(selectedFolders)||selectedFolders.length>10||new Set(selectedFolders).size!==selectedFolders.length||
       selectedFolders.some(x=>typeof x!=="string"||!pos(x))||!Number.isInteger(maxPages)||maxPages<1||maxPages>20)fail("scan_options");
-   const g=guard(get,context,80);
+   if(!["strict","cards"].includes(historyMode))fail("scan_options");
+   const cardOnly=historyMode==="cards",normalizeItem=cardOnly?kpCardItem:kpItem;
+   const g=guard(get,context,cardOnly?500:80);
    const before=kp(await g.read("user")).user;
    if(!obj(before)||typeof before.username!=="string"||!before.username.trim()||before.username.length>250)fail("account_unverified");
    const folders=folderList(await g.read("bookmarks")),memberships=[];
@@ -96,25 +127,25 @@ function createReadAdapters(){
      if(!obj(raw.folder)||String(pos(raw.folder.id))!==id||!Array.isArray(raw.items))fail("folder_mismatch");
      let rows;
      if(obj(raw.pagination)&&raw.items.length!==f.count){
-       rows=await collectPages(async(p,q)=>{const r=kp(await g.read(p,q));if(!obj(r.folder)||String(pos(r.folder.id))!==id)fail("folder_mismatch");return r;},path,"items",kpItem,{maxPages,knownCount:f.count});
+       rows=await collectPages(async(p,q)=>{const r=kp(await g.read(p,q));if(!obj(r.folder)||String(pos(r.folder.id))!==id)fail("folder_mismatch");return r;},path,"items",normalizeItem,{maxPages,knownCount:f.count,cardOnly});
      }else{
        // Documentation also describes an unpaginated folder result. Count and a
        // second read are required; never infer completeness from a short page.
-       rows=raw.items.map(kpItem);
+       rows=raw.items.map(normalizeItem);
        const second=kp(await g.read(path,{page:1,perpage:50}));
        if(!obj(second.folder)||String(pos(second.folder.id))!==id||!Array.isArray(second.items)||
-          JSON.stringify(second.items.map(kpItem))!==JSON.stringify(rows))fail("scan_changed");
+          JSON.stringify(second.items.map(normalizeItem))!==JSON.stringify(rows))fail("scan_changed");
      }
-     if(rows.length!==f.count||new Set(rows.map(x=>x.sourceId)).size!==rows.length)fail("folder_incomplete");
+     if(rows.length!==f.count||!cardOnly&&new Set(rows.map(x=>x.sourceId)).size!==rows.length)fail("folder_incomplete");
      for(const item of rows)memberships.push({folderId:id,...item});
    }
-   const observations=history?await collectPages(g.read,"history","history",kpHistory,{maxPages}):[];
+   const observations=history?await collectPages(g.read,"history","history",cardOnly?kpCardHistory:kpHistory,{maxPages,cardOnly}):[];
    if(JSON.stringify(folderList(await g.read("bookmarks")))!==JSON.stringify(folders))fail("scan_changed");
    const after=kp(await g.read("user")).user;
    if(!obj(after)||before.username!==after.username||before.reg_date!==after.reg_date)fail("scope_changed");
    g.check();
    // No username, token, raw provider body, media URL, or inferred history event.
-   return {status:"observed",accountStableDuringRead:true,folders,memberships,history:observations,requests:g.calls(),
+   return {status:"observed",accountStableDuringRead:true,folders,memberships,history:observations,historyMode,requests:g.calls(),
      authoritativeSnapshot:false,productionWrite:false};
  }
  function hdFavoritesPage(input){

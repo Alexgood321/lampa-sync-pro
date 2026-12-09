@@ -46,6 +46,8 @@ jobs:
         run: node --test tests/episode-view-v1.test.cjs
       - name: KinoPub one-shot plan and identity
         run: node --test tests/kinopub-import-plan.test.cjs
+      - name: KinoPub full synthetic client import (88 rows, CUB receipt)
+        run: node --test tests/kinopub-import-runtime.test.cjs
       - name: HDRezka v1 contract (isolated)
         run: node --test tests/hdrezka_contract_smoke.js
       - name: Universal CUB standalone diagnostic
@@ -234,3 +236,8 @@ jobs:
         run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/kinopub_import_v1.sql
       - name: KinoPub one-shot scope and destination ledger regression
         run: psql -v ON_ERROR_STOP=1 -f tests/kinopub_import_v1.sql
+
+      - name: KinoPub card membership without fake dates
+        run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/kinopub_card_membership_v027.sql
+      - name: KinoPub nullable date and durable scan accounting regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/kinopub_card_membership_v027.sql

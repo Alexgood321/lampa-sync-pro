@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.2.6';
+  var VERSION = '0.2.7';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3314,6 +3314,29 @@ function createReadAdapters(){
      // History.time is not yet a verified playback checkpoint or completion.
      confirmedCheckpoint:false,eventIdentity:null};
  }
+ // Card membership is different evidence from a playback checkpoint.
+ // Preserve the strict history reader for future episode/timeline ingestion.
+ function kpCardItem(row){
+   if(!obj(row)||!pos(row.id)||! /^[1-9]\d{0,11}$/.test(String(pos(row.id))))return {sourceId:null,providerType:null,quarantined:true,reason:"item_identity_missing"};
+   const t=typeof row.type==="string"&&/^[a-zA-Z0-9_-]{1,40}$/.test(row.type)?row.type.toLowerCase():"unknown";
+   return {sourceId:String(pos(row.id)),providerType:t,mediaKey:null,mappingEvidence:"pending"};
+ }
+ function kpCardHistory(row){
+   const item=kpCardItem(obj(row)?row.item:null);
+   if(item.quarantined)return {...item,deleted:null,lastSeen:null};
+   const flag=row.deleted;
+   const deleted=flag===true||flag===1||flag==="1"||flag==="true"?true:
+     flag===false||flag===0||flag==="0"||flag==="false"||!Object.prototype.hasOwnProperty.call(row,"deleted")?false:null;
+   const first=pos(row.first_seen),last=pos(row.last_seen);
+   const lastSeen=last&&last<=999999999999&&(!first||last>=first)?last:null;
+   const media=obj(row.media)?row.media:{};
+   // Missing/zero counter, first_seen, media ID and timing are not needed
+   // for membership. Unknown explicit deletion markers are quarantined.
+   return {...item,deleted,lastSeen,firstSeen:first,mediaId:pos(media.id)?String(pos(media.id)):null,
+     counter:n(row.counter),providerSeason:n(media.snumber,10000),providerEpisode:pos(media.number),
+     observedTime:n(row.time,86400),observedDuration:n(media.duration,86400),confirmedCheckpoint:false,eventIdentity:null,
+     ...(deleted===null?{quarantined:true,reason:"deletion_marker_unknown"}:{})};
+ }
  function folderList(raw){
    const r=kp(raw);if(!Array.isArray(r.items)||r.items.length>500)fail("folders_invalid");
    const seen=new Set(),out=[];
@@ -3331,28 +3354,36 @@ function createReadAdapters(){
  }
  async function collectPages(read,path,list,normalize,opts={}){
    const max=opts.maxPages||20, perpage=opts.perpage||50;
-   let first=null,all=[],seen=new Set();
+   let first=null,all=[],seen=new Set(),signatures=[];
    function unique(rows){return rows.map(normalize);}
    function key(x){return list==="history"?JSON.stringify([x.sourceId,x.mediaId,x.firstSeen,x.lastSeen,x.counter]):x.sourceId;}
    for(let i=1;i<=max;i++){
      const p=page(await read(path,{page:i,perpage}),list,i,opts.knownCount==null?null:opts.knownCount);
      if(!first){first=p;if(p.total>max||p.count>2000)fail("scan_limit");}
      if(first.total!==p.total||first.count!==p.count||first.size!==p.size||first.reported!==p.reported)fail("scan_changed");
-     for(const x of unique(p.rows)){const k=key(x);if(seen.has(k))fail("duplicate_page_row");seen.add(k);all.push(x);}
+     const normalized=unique(p.rows);
+     signatures.push(JSON.stringify(normalized));
+     for(const x of normalized){const k=key(x);if(!opts.cardOnly&&seen.has(k))fail("duplicate_page_row");seen.add(k);all.push(x);}
      if(i===Math.max(1,p.total)){
        if(all.length!==p.count)fail("scan_incomplete");
-       const again=page(await read(path,{page:1,perpage}),list,1,opts.knownCount==null?null:opts.knownCount);
-       if(again.total!==first.total||again.count!==first.count||again.size!==first.size||again.reported!==first.reported||
-          JSON.stringify(unique(again.rows))!==JSON.stringify(unique(first.rows)))fail("scan_changed");
+       // Card-only imports can legitimately contain multiple history rows
+       // for the same work. Re-read every page, including the final page.
+       for(let j=1;j<=(opts.cardOnly?Math.max(1,p.total):1);j++){
+         const again=page(await read(path,{page:j,perpage}),list,j,opts.knownCount==null?null:opts.knownCount);
+         if(again.total!==first.total||again.count!==first.count||again.size!==first.size||again.reported!==first.reported||
+            JSON.stringify(unique(again.rows))!==signatures[j-1])fail("scan_changed");
+       }
        return all;
      }
    }
    fail("scan_limit");
  }
- async function kinoPubRead({get,context,selectedFolders=[],history=true,maxPages=20}){
+ async function kinoPubRead({get,context,selectedFolders=[],history=true,maxPages=20,historyMode="strict"}){
    if(!Array.isArray(selectedFolders)||selectedFolders.length>10||new Set(selectedFolders).size!==selectedFolders.length||
       selectedFolders.some(x=>typeof x!=="string"||!pos(x))||!Number.isInteger(maxPages)||maxPages<1||maxPages>20)fail("scan_options");
-   const g=guard(get,context,80);
+   if(!["strict","cards"].includes(historyMode))fail("scan_options");
+   const cardOnly=historyMode==="cards",normalizeItem=cardOnly?kpCardItem:kpItem;
+   const g=guard(get,context,cardOnly?500:80);
    const before=kp(await g.read("user")).user;
    if(!obj(before)||typeof before.username!=="string"||!before.username.trim()||before.username.length>250)fail("account_unverified");
    const folders=folderList(await g.read("bookmarks")),memberships=[];
@@ -3363,25 +3394,25 @@ function createReadAdapters(){
      if(!obj(raw.folder)||String(pos(raw.folder.id))!==id||!Array.isArray(raw.items))fail("folder_mismatch");
      let rows;
      if(obj(raw.pagination)&&raw.items.length!==f.count){
-       rows=await collectPages(async(p,q)=>{const r=kp(await g.read(p,q));if(!obj(r.folder)||String(pos(r.folder.id))!==id)fail("folder_mismatch");return r;},path,"items",kpItem,{maxPages,knownCount:f.count});
+       rows=await collectPages(async(p,q)=>{const r=kp(await g.read(p,q));if(!obj(r.folder)||String(pos(r.folder.id))!==id)fail("folder_mismatch");return r;},path,"items",normalizeItem,{maxPages,knownCount:f.count,cardOnly});
      }else{
        // Documentation also describes an unpaginated folder result. Count and a
        // second read are required; never infer completeness from a short page.
-       rows=raw.items.map(kpItem);
+       rows=raw.items.map(normalizeItem);
        const second=kp(await g.read(path,{page:1,perpage:50}));
        if(!obj(second.folder)||String(pos(second.folder.id))!==id||!Array.isArray(second.items)||
-          JSON.stringify(second.items.map(kpItem))!==JSON.stringify(rows))fail("scan_changed");
+          JSON.stringify(second.items.map(normalizeItem))!==JSON.stringify(rows))fail("scan_changed");
      }
-     if(rows.length!==f.count||new Set(rows.map(x=>x.sourceId)).size!==rows.length)fail("folder_incomplete");
+     if(rows.length!==f.count||!cardOnly&&new Set(rows.map(x=>x.sourceId)).size!==rows.length)fail("folder_incomplete");
      for(const item of rows)memberships.push({folderId:id,...item});
    }
-   const observations=history?await collectPages(g.read,"history","history",kpHistory,{maxPages}):[];
+   const observations=history?await collectPages(g.read,"history","history",cardOnly?kpCardHistory:kpHistory,{maxPages,cardOnly}):[];
    if(JSON.stringify(folderList(await g.read("bookmarks")))!==JSON.stringify(folders))fail("scan_changed");
    const after=kp(await g.read("user")).user;
    if(!obj(after)||before.username!==after.username||before.reg_date!==after.reg_date)fail("scope_changed");
    g.check();
    // No username, token, raw provider body, media URL, or inferred history event.
-   return {status:"observed",accountStableDuringRead:true,folders,memberships,history:observations,requests:g.calls(),
+   return {status:"observed",accountStableDuringRead:true,folders,memberships,history:observations,historyMode,requests:g.calls(),
      authoritativeSnapshot:false,productionWrite:false};
  }
  function hdFavoritesPage(input){
@@ -4542,27 +4573,51 @@ function createHistoryObservation(){
     }
 function createKinoImportPlan(){
  function fail(code){throw Error(code);}
- function plan(scan){
+ function prepare(scan){
    if(!scan||scan.status!=='observed'||scan.accountStableDuringRead!==true||!Array.isArray(scan.memberships)||!Array.isArray(scan.history))fail('snapshot_unverified');
-   var rows=new Map(),types=new Map();
+   var cards=scan.historyMode==='cards',rows=new Map(),types=new Map(),conflicts=new Set();
+   var report={book_rows:scan.memberships.length,history_rows:scan.history.length,deleted_history:0,review_book:0,review_history:0,unknown_history_dates:0},reasons={};
+   function reject(g,why){report[g==='book'?'review_book':'review_history']++;reasons[why]=(reasons[why]||0)+1;}
+   function good(x){return x&&/^[1-9]\d{0,11}$/.test(x.sourceId||'')&&/^[a-zA-Z0-9_-]{1,40}$/.test(x.providerType||'');}
+   function observe(x){
+     if(!good(x)||x.quarantined||x.deleted===true||x.providerType==='unknown')return;
+     if(types.has(x.sourceId)&&types.get(x.sourceId)!==x.providerType)conflicts.add(x.sourceId);
+     else types.set(x.sourceId,x.providerType);
+   }
+   if(cards){scan.memberships.forEach(observe);scan.history.forEach(observe);}
    function add(x,g,last){
-     if(!x||! /^[1-9]\d{0,11}$/.test(x.sourceId||'')||! /^[a-zA-Z0-9_-]{1,40}$/.test(x.providerType||''))fail('source_identity_missing');
-     if(types.has(x.sourceId)&&types.get(x.sourceId)!==x.providerType)fail('source_type_conflict');
-     types.set(x.sourceId,x.providerType);
+     if(!good(x)||x.quarantined){if(cards)return reject(g,x&&x.reason||'source_identity_missing');fail('source_identity_missing');}
+     if(cards&&conflicts.has(x.sourceId))return reject(g,'source_type_conflict');
+     if(!cards&&types.has(x.sourceId)&&types.get(x.sourceId)!==x.providerType)fail('source_type_conflict');
+     var t=types.get(x.sourceId)||x.providerType;if(!cards)types.set(x.sourceId,t);
      var k=g+':'+x.sourceId,old=rows.get(k);
-     if(!old||last>old.last_seen)rows.set(k,{source_id:x.sourceId,target_group:g,provider_type:x.providerType,last_seen:last});
+     if(!old||last!==null&&(old.last_seen===null||last>old.last_seen))rows.set(k,{source_id:x.sourceId,target_group:g,provider_type:t,last_seen:last});
    }
    scan.memberships.forEach(function(x){add(x,'book',null);});
    scan.history.forEach(function(x){
-     if(x.deleted===true)return;
+     if(x&&x.deleted===true){report.deleted_history++;return;}
+     if(cards){
+       if(!x||x.quarantined||x.deleted!==false)return reject('history',x&&x.reason||'history_unverified');
+       var last=Number.isSafeInteger(x.lastSeen)&&x.lastSeen>0&&x.lastSeen<=999999999999?x.lastSeen:null;
+       if(last===null)report.unknown_history_dates++;
+       add(x,'history',last);return;
+     }
      if(x.deleted!==false||!Number.isSafeInteger(x.lastSeen)||x.lastSeen<1)fail('history_unverified');
      add(x,'history',x.lastSeen);
    });
    if(rows.size>6000)fail('scan_limit');
-   return Array.from(rows.values()).sort(function(a,b){return a.target_group.localeCompare(b.target_group)||((a.last_seen||0)-(b.last_seen||0))||a.source_id.localeCompare(b.source_id);});
+   var items=Array.from(rows.values()).sort(function(a,b){return a.target_group.localeCompare(b.target_group)||((a.last_seen===null?Number.MAX_SAFE_INTEGER:a.last_seen)-(b.last_seen===null?Number.MAX_SAFE_INTEGER:b.last_seen))||a.source_id.localeCompare(b.source_id);});
+   return {items:items,report:report,reasons:reasons};
  }
+ function plan(scan){return prepare(scan).items;}
  function kind(t){
-   return ['movie','film','documovie','animation','short'].includes(t)?'movie':['serial','tv','series','docuserial','tvshow'].includes(t)?'tv':'';
+   return ['movie','film','documovie','animation','short','3d'].includes(t)?'movie':['serial','tv','series','docuserial','tvshow'].includes(t)?'tv':'';
+ }
+ function detailKind(item,detail){
+   if(!detail||String(detail.id)!==item.source_id||typeof detail.type!=='string')return '';
+   var t=detail.type.toLowerCase();
+   if(item.provider_type!=='unknown'&&item.provider_type.toLowerCase()!==t)return '';
+   return kind(t);
  }
  function imdb(x){
    var s=String(x==null?'':x).replace(/^tt/i,'');
@@ -4570,8 +4625,8 @@ function createKinoImportPlan(){
    return 'tt'+String(Number(s)).padStart(7,'0');
  }
  function proof(item,detail,found,full){
-   var k=kind(item.provider_type),ext=detail&&imdb(detail.imdb);
-   if(!k||!detail||String(detail.id)!==item.source_id||detail.type!==item.provider_type||!ext||! /^(19|20)\d{2}$/.test(String(detail.year||'')))return null;
+   var k=detailKind(item,detail),ext=detail&&imdb(detail.imdb);
+   if(!k||!ext||! /^(18|19|20)\d{2}$/.test(String(detail.year||'')))return null;
    if(!found||!Array.isArray(found.movie_results)||!Array.isArray(found.tv_results))return null;
    var candidates=found.movie_results.map(function(c){return {kind:'movie',card:c};}).concat(found.tv_results.map(function(c){return {kind:'tv',card:c};}));
    if(candidates.length!==1||candidates[0].kind!==k||!full||String(full.id)!==String(candidates[0].card.id)||! /^[1-9]\d{0,11}$/.test(String(full.id))||
@@ -4579,7 +4634,7 @@ function createKinoImportPlan(){
      String(full[k==='tv'?'first_air_date':'release_date']||'').slice(0,4)!==String(detail.year))return null;
    return {media:'tmdb:'+k+':'+full.id,external_id:ext,kind:k,card:Object.assign({},full,{source:'tmdb'})};
  }
- return Object.freeze({plan:plan,kind:kind,imdb:imdb,proof:proof});
+ return Object.freeze({plan:plan,prepare:prepare,kind:kind,detailKind:detailKind,imdb:imdb,proof:proof});
 }
     /* KINOPUB_IMPORT_BEGIN */
     var kpPlan=createKinoImportPlan(),kpBusy=false,kpScanning=false,kpTimer=null,kpLast='off',kpEnabledKey='lsp_kp_import_v1_enabled';
@@ -4633,8 +4688,9 @@ function createKinoImportPlan(){
     async function kpProcess(c,j){
       if(!j||! /^[1-9]\d{0,11}$/.test(j.source_id||'')||!['book','history'].includes(j.target_group))throw Error('invalid_work');
       if(j.state==='mapping'){
-        var detail=await kpGet(c,'items/'+j.source_id),it=detail&&detail.item,kind=kpPlan.kind(j.provider_type),ext=it&&kpPlan.imdb(it.imdb);
-        if(Number(detail&&detail.status)!==200||!it||String(it.id)!==j.source_id||it.type!==j.provider_type)return kpFeedback(c,j,'mapping_conflict');
+        var detail=await kpGet(c,'items/'+j.source_id),it=detail&&detail.item,kind=kpPlan.detailKind(j,it),ext=it&&kpPlan.imdb(it.imdb);
+        if(Number(detail&&detail.status)!==200||!it||String(it.id)!==j.source_id||
+          typeof it.type!=='string'||j.provider_type!=='unknown'&&it.type.toLowerCase()!==j.provider_type.toLowerCase())return kpFeedback(c,j,'mapping_conflict');
         if(!kind)return kpFeedback(c,j,'unsupported_type');
         if(!ext)return kpFeedback(c,j,'mapping_missing');
         var f=await kpTMDB(c,'find/'+ext+'?external_source=imdb_id');
@@ -4701,16 +4757,22 @@ function createKinoImportPlan(){
         var raw=await kpGet(c,'bookmarks');
         if(Number(raw&&raw.status)!==200||!Array.isArray(raw.items)||raw.items.length>10)throw Error('folder_scan_limit');
         var ids=raw.items.map(function(f){return String(f&&f.id||'');});
-        var scan=await cubReader.kinoPubRead({get:async function(p,q){var r=await kpGet(c,p,q);describe(p,q,r);return r;},context:function(){return kpSame(c)?{scope:c.sourceScope,session:c.sourceSession}:null;},selectedFolders:ids,history:true,maxPages:20});
+        var scan=await cubReader.kinoPubRead({get:async function(p,q){var r=await kpGet(c,p,q);describe(p,q,r);return r;},context:function(){return kpSame(c)?{scope:c.sourceScope,session:c.sourceSession}:null;},selectedFolders:ids,history:true,maxPages:20,historyMode:'cards'});
         var got=scan.folders.map(function(f){return f.id;}).sort();
         if(JSON.stringify(got)!==JSON.stringify(ids.slice().sort()))throw Error('folder_scan_changed');
-        var items=kpPlan.plan(scan),b=items.filter(function(x){return x.target_group==='book';}).length,h=items.length-b;
+        var prepared=kpPlan.prepare(scan),items=prepared.items,summary=prepared.report,b=items.filter(function(x){return x.target_group==='book';}).length,h=items.length-b;
         kpLast='snapshot_verified';
-        L.Select.show({title:'KinoPub → CUB: '+b+' избранных, '+h+' карточек истории. Только отсутствующие, без дат и таймкодов.',
-          items:[{title:'Отмена'},{title:'Запустить разовый импорт',approve:true}],
+        var preview=[{title:'Исходные строки: избранное '+summary.book_rows+' · история '+summary.history_rows},
+          {title:'Карточки после дедупликации: избранное '+b+' · история '+h},
+          {title:'Исключено: удалённые '+summary.deleted_history+' · требуют проверки '+(summary.review_book+summary.review_history)},
+          {title:'История без подтверждённой даты: '+summary.unknown_history_dates+' строк. Карточки не теряются.'}];
+        Object.keys(prepared.reasons).forEach(function(k){preview.push({title:k+': '+prepared.reasons[k]});});
+        preview.push({title:'Отмена'});
+        if(items.length)preview.push({title:'Запустить разовый импорт',approve:true});
+        L.Select.show({title:'KinoPub → CUB: только отсутствующие карточки',items:preview,
           onSelect:async function(x){if(!x||!x.approve)return;try{
             if(!kpSame(c))throw Error('scope_changed');
-            var r=await kpRpc(c,'start',{items:items});if(r.status!=='import_status')throw Error(r.status);
+            var r=await kpRpc(c,'start',{items:items,scan_report:summary});if(r.status!=='import_status')throw Error(r.status);
             kpEnable(true);kpSchedule(1000);kpShow(c,r);
           }catch(e){note('KinoPub: '+errorCode(e));}}});
       }catch(e){kpLast=errorCode(e);
@@ -4730,6 +4792,8 @@ function createKinoImportPlan(){
       var rows=[{title:'KinoPub → CUB · '+kpLast},{title:'Без удаления, без обратной записи и таймкодов'}];
       if(r.status==='import_none')rows.push({title:'Считать все папки и историю',action:'prepare'});
       else if(r.status==='import_status'){
+        var s=r.scan_report||{};
+        if(Object.prototype.hasOwnProperty.call(s,'history_rows'))rows.push({title:'Исходные строки: '+s.book_rows+' / '+s.history_rows+' · требуют проверки '+(s.review_book+s.review_history)+' · удалённые '+s.deleted_history});
         ['book','history'].forEach(function(g){
           var q=r.counts&&r.counts[g]||{},sum=Object.keys(q).reduce(function(n,k){return n+Number(q[k]||0);},0);
           rows.push({title:(g==='book'?'Избранное':'История')+': '+sum+' · добавлено '+(q.confirmed||0)+' · уже есть '+(q.present||0)+' · ранее было '+(q.suppressed||0)+' · проверка '+(q.review||0)+' · осталось '+((q.mapping||0)+(q.ready||0)+(q.uncertain||0))});

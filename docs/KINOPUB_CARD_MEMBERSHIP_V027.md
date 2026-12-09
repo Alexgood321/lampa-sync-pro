@@ -1,0 +1,3 @@
+# Sync Pro 0.2.7
+
+Card-only imports use independent membership proof instead of requiring a complete playback event. Unknown/zero counters, missing media ID or missing/inconsistent dates do not block a verified item. Explicit deleted rows are excluded; unknown deletion, missing provider ID and contradictory types are accounted for separately. Every history page is read twice; cardinality, account, pagination and folder inventory still checked. Dates remain null rather than invented, and scan accounting persists on the job. Existing strict reader remains for future episode work. IMDb/type/year proof and fenced CUB write unchanged. SQL migration is additive to KinoPub only, rollback restores previous gateway while retaining data.
