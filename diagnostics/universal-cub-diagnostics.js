@@ -177,24 +177,35 @@ function createReadAdapters(){
    if(version===null||!Array.isArray(r.bookmarks)||r.bookmarks.length>10000)fail("cub_dump_invalid");
    return {version,rows:r.bookmarks};
  }
- function targetReadback(raw,mediaKey,group,expected){
+ function targetReadback(raw,mediaKey,group,expected,options){
    const m=typeof mediaKey==="string"&&mediaKey.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
    if(!m||!["book","wath","history","like"].includes(group))return {state:"unknown"};
    let d;try{d=cubDump(raw);}catch(_){return {state:"unknown"};}
    let matches=0;
-   const conflict=reason=>({state:"conflict",version:d.version,reason});
+   const conflict=(reason,detail)=>({state:"conflict",version:d.version,reason,...(detail?{detail}:{} )});
    const norm=x=>typeof x==="string"?x.normalize("NFKC").toLowerCase().replace(/ё/g,"е").replace(/[^\p{L}\p{N}]/gu,""):"";
-   const legacy=group==="history"&&obj(expected)&&String(expected.id)===m[2]&&expected.source==="tmdb";
+   const legacy=(group==="history"||group==="book"&&options&&options.legacyBook===true)&&obj(expected)&&String(expected.id)===m[2]&&expected.source==="tmdb";
    const tv=m[1]==="tv",orig=tv?"original_name":"original_title",local=tv?"name":"title",date=tv?"first_air_date":"release_date";
-   function legacyMatches(card){
-     if(!legacy||!obj(card)||![undefined,null,"","tmdb","cub"].includes(card.source))return false;
+   function legacyDetail(card){
+     if(!legacy||!obj(card)||![undefined,null,"","tmdb","cub"].includes(card.source))return "readback_conflict_legacy";
      const other=tv?"original_title":"original_name",otherDate=tv?"release_date":"first_air_date";
-     if(card[other]||card[otherDate]||card.media_type&&card.media_type!==m[1]||card.type&&["movie","tv"].includes(card.type)&&card.type!==m[1])return false;
+     if(card[other]||card[otherDate]||card.media_type&&card.media_type!==m[1]||card.type&&["movie","tv"].includes(card.type)&&card.type!==m[1])return "readback_conflict_legacy_kind";
      const year=String(card[date]||"").slice(0,4),wanted=String(expected[date]||"").slice(0,4);
-     if(!/^(19|20)\d{2}$/.test(year)||year!==wanted)return false;
-     const oldOriginal=norm(card[orig]),wantedOriginal=norm(expected[orig]);
-     if(oldOriginal)return !!wantedOriginal&&oldOriginal===wantedOriginal;
-     return ["tmdb","cub"].includes(card.source)&&norm(card[local]).length>=3&&norm(card[local])===norm(expected[local]);
+     const oldOriginal=norm(card[orig]),wantedOriginal=norm(expected[orig]),oldLocal=norm(card[local]),wantedLocal=norm(expected[local]);
+     const exactOriginal=oldOriginal.length>=3&&oldOriginal===wantedOriginal;
+     const exactLocal=oldLocal.length>=3&&oldLocal===wantedLocal;
+     const known=["tmdb","cub"].includes(card.source);
+     if(!/^(18|19|20)\d{2}$/.test(year)||! /^(18|19|20)\d{2}$/.test(wanted)){
+       // Only an explicitly typed known namespace plus two distinct exact
+       // titles can recover a missing date. Never assume a date for unknown source.
+       if(!card[date]&&known&&exactOriginal&&exactLocal&&wantedOriginal!==wantedLocal&&
+         (card.media_type===m[1]||card.type===m[1]))return "";
+       return "readback_conflict_legacy_year_missing";
+     }
+     if(year!==wanted)return "readback_conflict_legacy_year";
+     if(oldOriginal)return exactOriginal?"":"readback_conflict_legacy_original";
+     if(known&&exactLocal)return "";
+     return oldLocal?"readback_conflict_legacy_local":"readback_conflict_legacy_title_missing";
    }
    for(const row of d.rows){
      if(!obj(row)||typeof row.type!=="string"||!row.type||!["string","number"].includes(typeof row.card_id)||!String(row.card_id).trim())return {state:"unknown"};
@@ -211,8 +222,10 @@ function createReadAdapters(){
      if(kind&&kind!==m[1])return conflict("readback_conflict_type");
      if(!["tmdb","cub"].includes(card.source)){
        if(![undefined,null,""].includes(card.source))return conflict("readback_conflict_source");
-       if(!legacyMatches(card))return conflict("readback_conflict_legacy");
-     }else if(kind!==m[1]&&!legacyMatches(card))return conflict("readback_conflict_type");
+       const why=legacyDetail(card);if(why)return conflict("readback_conflict_legacy",why);
+     }else if(kind!==m[1]){
+       const why=legacyDetail(card);if(why)return conflict("readback_conflict_type",why);
+     }
      if(legacy&&(card.media_type&&card.media_type!==m[1]||card.type&&["movie","tv"].includes(card.type)&&card.type!==m[1]))return conflict("readback_conflict_type");
      if(row.type===group)matches++;
    }

@@ -16,7 +16,7 @@ function createExecutor(readback){
    for(const k of ["poster_path","backdrop_path"]){if(typeof card[k]==="string"&&/^\/[A-Za-z0-9_.-]{1,200}$/.test(card[k]))out[k]=card[k];}
    return out;
  }
- async function deliver({queue,cub,context,binding,card,media,group="book",worker,enabled=false,capabilityVerified=false,legacyHistoryVerified=false}){
+ async function deliver({queue,cub,context,binding,card,media,group="book",worker,enabled=false,capabilityVerified=false,legacyHistoryVerified=false,legacyBookVerified=false}){
    // Isolated pilot only. Actual caller must prove binding/mapping and validate
    // the capabilities on this profile. No automatic history or reverse writer.
    if(enabled!==true||capabilityVerified!==true||(group!=="book"&&!(group==="history"&&legacyHistoryVerified===true)))return {status:"disabled",posted:false};
@@ -42,7 +42,7 @@ function createExecutor(readback){
      if(!same())throw Error("scope_changed");
      let raw;try{raw=await cub.dump();}catch(e){if(!same())throw Error("scope_changed");return {state:"unknown",reason:e&&e.message==="cub_read_timeout"?"readback_timeout":"readback_dump_failed"};}
      if(!same())throw Error("scope_changed");
-     return readback(raw,media,group,safe);
+     return readback(raw,media,group,safe,legacyBookVerified?{legacyBook:true}:undefined);
    }
    function validRevision(v){return Number.isSafeInteger(v)&&v>=0;}
    try{
@@ -52,7 +52,7 @@ function createExecutor(readback){
      fence=claim.fence;
      const before=await observe();
      if(!["present","absent"].includes(before.state)||!validRevision(before.version)){
-       const reason=before.state==="conflict"?(group==="history"&&before.reason?before.reason:"readback_conflict"):before.reason||
+       const reason=before.state==="conflict"?(group==="history"||legacyBookVerified?before.detail||before.reason||"readback_conflict":"readback_conflict"):before.reason||
          (["present","absent"].includes(before.state)?"readback_revision_invalid":"readback_unknown");
        let deferred=false;
        if(group==="history"){

@@ -36,3 +36,11 @@ test('unknown list type may be resolved only by exact authenticated detail and I
  assert.equal(core.proof(j,d,f,full).media,'tmdb:movie:77');assert.equal(core.proof(j,{...d,id:6},f,full),null);
  assert.equal(core.proof({...j,provider_type:'serial'},d,f,full),null);
 });
+
+test('exact verified IMDb permits missing year but never a contradictory one',()=>{
+ const j={source_id:'5',provider_type:'serial'},d={id:5,type:'serial',imdb:123456};
+ const f={tv_results:[{id:77}],movie_results:[]},full={id:77,first_air_date:'2022-01-01',external_ids:{imdb_id:'tt0123456'}};
+ assert.equal(core.proof(j,d,f,full).media,'tmdb:tv:77');
+ assert.equal(core.proof(j,{...d,year:2021},f,full),null);
+ assert.equal(core.proof(j,d,f,{...full,external_ids:{imdb_id:'tt9999999'}}),null);
+});
