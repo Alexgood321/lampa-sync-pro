@@ -234,3 +234,8 @@ jobs:
         run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/kinopub_import_v1.sql
       - name: KinoPub one-shot scope and destination ledger regression
         run: psql -v ON_ERROR_STOP=1 -f tests/kinopub_import_v1.sql
+
+      - name: KinoPub card membership without fake dates
+        run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/kinopub_card_membership_v027.sql
+      - name: KinoPub nullable date and durable scan accounting regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/kinopub_card_membership_v027.sql

@@ -75,3 +75,34 @@ test('history legacy card fallback requires matching independently obtained meta
  assert.equal(check({id:100,source:"tmdb",original_name:"TV",first_air_date:"2021-01-01"}).reason,"readback_conflict_type");
  assert.equal(core.targetReadback(dump([row({id:100,original_title:"Film",release_date:"2021-02-01"})]),"tmdb:movie:100","book",expected).state,"conflict");
 });
+
+test('card-only history accepts zero counter, missing first/last/media, numeric deletion and isolates bad rows',async()=>{
+ const rows=[
+   {item:{id:123,type:'serial'},counter:0,last_seen:200,deleted:0},
+   {item:{id:124,type:'movie'},deleted:'false',counter:0},
+   {item:{id:125,type:'serial'},deleted:1},
+   {item:{id:126,type:'serial'},deleted:null},
+   null,
+   {item:{id:127},first_seen:400,last_seen:100}
+ ];
+ const response={status:200,history:rows,pagination:{total:1,current:1,perpage:50,total_items:rows.length}};
+ const read=async p=>p==='user'?{status:200,user:{username:'x',reg_date:1}}:p==='bookmarks'?{status:200,items:[]}:response;
+ const r=await core.kinoPubRead({get:read,context:()=>({scope:'a',session:'b'}),historyMode:'cards'});
+ assert.equal(r.history.length,6);assert.equal(r.history[0].lastSeen,200);assert.equal(r.history[1].lastSeen,null);
+ assert.equal(r.history[2].deleted,true);assert.equal(r.history[3].quarantined,true);assert.equal(r.history[4].quarantined,true);
+ assert.equal(r.history[5].providerType,'unknown');assert.equal(r.history[5].lastSeen,null);
+ assert.ok(r.history.every(x=>!x.confirmedCheckpoint));
+});
+test('card-only scan reads both pages twice, verifies 88 raw rows and rejects second-page change',async()=>{
+ const make=(changed=false)=>{let visits={};return async(p,q)=>{
+   if(p==='user')return {status:200,user:{username:'a',reg_date:1}};
+   if(p==='bookmarks')return {status:200,items:[]};
+   let page=q.page;visits[page]=(visits[page]||0)+1;
+   let history=Array.from({length:page===1?50:38},(_,i)=>({item:{id:1+(page-1)*50+i,type:'serial'},counter:0,deleted:0}));
+   if(changed&&page===2&&visits[page]===2)history[37].item.id=999;
+   return {status:200,history,pagination:{current:page,total:2,perpage:50,total_items:88}};
+ };};
+ const opts={context:()=>({scope:'a',session:'b'}),historyMode:'cards'};
+ const r=await core.kinoPubRead({...opts,get:make()});assert.equal(r.history.length,88);assert.equal(r.requests,8);
+ await assert.rejects(()=>core.kinoPubRead({...opts,get:make(true)}),/scan_changed/);
+});
