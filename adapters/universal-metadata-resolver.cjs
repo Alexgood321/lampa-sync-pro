@@ -8,16 +8,25 @@ function createMetadataResolver(){
   function origOf(c,kind){return norm(kind==="movie"?c.original_title:c.original_name);}
   function localOf(c,kind){return norm(kind==="movie"?c.title:c.name);}
   function cardId(c){return c&&/^[1-9]\d{0,11}$/.test(String(c.id))?String(c.id):null;}
-  async function resolve(item,detail,get,valid){
-    if(!item||!detail||detail.identityVerified!==true||detail.sourceId!==item.sourceId||
-        detail.imdbConflict!==false||detail.imdbId!==null||!["movie","tv"].includes(item.kind)||
-        !/^(19|20)\d{2}$/.test(item.year)||!valid())return null;
+  // A transliteration is not a contradiction. Compare only names in a
+  // shared known script. Uncomparable names never count as positive evidence.
+  function script(v){
+    const latin=/[a-z\u00c0-\u024f]/i.test(v),cyr=/[\u0400-\u052f]/.test(v);
+    return latin&&!cyr?"latin":cyr&&!latin?"cyrillic":"";
+  }
+  async function resolve(item,detail,get,valid,report){
+    function fail(code){if(typeof report==="function")report(code);return null;}
+    if(!valid())return fail("scope_changed");
+    if(!item||!detail||detail.identityVerified!==true||detail.sourceId!==item.sourceId)return fail("source_identity_missing");
+    if(detail.imdbConflict!==false)return fail("imdb_conflict");
+    if(detail.imdbId!==null)return fail("external_id_not_verified");
+    if(!["movie","tv"].includes(item.kind)||!/^(19|20)\d{2}$/.test(item.year))return fail("source_type_year_missing");
     const original=norm(detail.originalTitle);
     const aliases=String(item.title||"").split(/\s*\/\s*/).map(s=>s.trim()).filter(Boolean);
     const localized=aliases.map(norm).filter(x=>x&&x!==original);
-    if(!original||original.length<3||!aliases.length||aliases.length>4)return null;
+    if(!original||original.length<3||!aliases.length||aliases.length>4)return fail('source_title_missing');
     const queries=[detail.originalTitle.trim(),...aliases].filter((x,i,a)=>a.findIndex(y=>norm(y)===norm(x))===i);
-    if(queries.length>4)return null;
+    if(queries.length>4)return fail('search_limit');
     const hits=new Map();
     let originalHit=false,aliasHit=false;
     const kind=item.kind;
@@ -25,30 +34,32 @@ function createMetadataResolver(){
       let pages=null,total=null,received=0;
       const seen=new Set(),matched=new Set();
       for(let page=1;page<=(pages===null?1:pages);page++){
-        if(!valid())return null;
-        const r=await get("search/"+kind+"?query="+encodeURIComponent(q)+(kind==="movie"?"&year=":"&first_air_date_year=")+item.year+"&page="+page);
+        if(!valid())return fail("scope_changed");
+        const r=await get("search/"+kind+"?query="+encodeURIComponent(q)+(kind==="movie"?"&year=":"&first_air_date_year=")+item.year+"&page="+page,norm(q)===original?"en-US":"ru-RU");
         if(!valid()||!r||!Array.isArray(r.results)||!integer(r.page)||r.page!==page||!integer(r.total_pages)||r.total_pages>3||
             !integer(r.total_results)||r.total_results>60||(r.total_results>0&&r.total_pages<1)||
-            (pages!==null&&(pages!==r.total_pages||total!==r.total_results)))return null;
+            (pages!==null&&(pages!==r.total_pages||total!==r.total_results)))return fail('search_pagination_unverified');
         pages=r.total_pages;total=r.total_results;
         for(const row of r.results){
           const id=cardId(row);
-          if(!id||seen.has(id))return null;
+          if(!id||seen.has(id))return fail('search_duplicate_or_invalid_id');
           seen.add(id);received++;
           if((row.source&&row.source!=="tmdb")||(row.media_type&&row.media_type!==kind))continue;
           if(yearOf(row,kind)!==item.year||origOf(row,kind)!==original)continue;
           hits.set(id,row);matched.add(id);
         }
       }
-      if(received!==total||matched.size>1)return null;
-      if(norm(q)===original){if(matched.size!==1)return null;originalHit=true;}
+      if(received!==total)return fail('search_incomplete');
+      if(matched.size>1)return fail('multiple_exact_matches');
+      if(norm(q)===original){if(matched.size!==1)return fail('original_not_found');originalHit=true;}
       else if(matched.size===1)aliasHit=true;
     }
-    if(hits.size!==1||!originalHit||!valid())return null;
+    if(!valid())return fail("scope_changed");
+    if(hits.size!==1||!originalHit)return fail("multiple_exact_matches");
     const [id,hit]=[...hits][0];
-    const full=await get(kind+"/"+id+"?append_to_response=external_ids,credits,alternative_titles");
+    const full=await get(kind+"/"+id+"?append_to_response=external_ids,credits,alternative_titles,translations","ru-RU");
     if(!valid()||!full||cardId(full)!==id||yearOf(full,kind)!==item.year||origOf(full,kind)!==original||
-        (full.source&&full.source!=="tmdb")||(full.media_type&&full.media_type!==kind))return null;
+        (full.source&&full.source!=="tmdb")||(full.media_type&&full.media_type!==kind))return fail("details_disagree");
     // Search and details must agree on original title and year. The local
     // title is a separate check, not just another spelling of the original.
     const alt=full.alternative_titles;
@@ -57,6 +68,10 @@ function createMetadataResolver(){
       const a=kind==="movie"?alt.titles:alt.results;
       if(Array.isArray(a))a.forEach(x=>{if(x&&x.iso_3166_1==="RU")names.push(norm(x.title));});
     }
+    const translations=full.translations&&full.translations.translations;
+    if(Array.isArray(translations))translations.forEach(x=>{
+      if(x&&x.iso_639_1==="ru"&&x.data)names.push(norm(kind==="movie"?x.data.title:x.data.name));
+    });
     const localMatch=localized.some(x=>names.includes(x));
     const directors=Array.isArray(detail.directors)?detail.directors.map(norm).filter(Boolean):[];
     const crew=full.credits&&Array.isArray(full.credits.crew)?full.credits.crew.filter(x=>x&&x.job==="Director").flatMap(x=>[norm(x.name),norm(x.original_name)]).filter(Boolean):[];
@@ -64,10 +79,14 @@ function createMetadataResolver(){
     const durationKnown=kind==="movie"&&integer(detail.runtime)&&detail.runtime>=20&&integer(full.runtime)&&full.runtime>=20;
     const runtimeMatch=durationKnown&&Math.abs(detail.runtime-full.runtime)<=2;
     // Reject contradictory independent metadata rather than falling back.
-    if(directors.length&&crew.length&&!directorMatch)return null;
-    if(durationKnown&&!runtimeMatch)return null;
-    if(!(localMatch&&aliasHit)&&!(directorMatch&&runtimeMatch))return null;
-    return {card:full,kind:kind,media:"tmdb:"+kind+":"+id,method:localMatch&&aliasHit?"original_local_year":"original_director_runtime"};
+    const comparable=directors.some(d=>script(d)&&crew.some(n=>script(n)===script(d)));
+    if(comparable&&!directorMatch)return fail("director_conflict");
+    if(durationKnown&&!runtimeMatch)return fail("runtime_conflict");
+    // When a local search alias is not indexed, exact localized metadata
+    // on the full card plus a matching duration can corroborate the unique
+    // original-title search. An incomplete search or conflicting ID still fails.
+    if(!(localMatch&&(aliasHit||runtimeMatch))&&!(directorMatch&&runtimeMatch))return fail("corroboration_missing");
+    return {card:full,kind:kind,media:"tmdb:"+kind+":"+id,method:localMatch&&aliasHit?"original_local_year":localMatch&&runtimeMatch?"original_local_runtime":"original_director_runtime"};
   }
   return Object.freeze({resolve});
 }

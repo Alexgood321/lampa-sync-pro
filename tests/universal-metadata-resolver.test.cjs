@@ -21,3 +21,27 @@ test('second page exact competitor blocks auto mapping',async()=>{const get=asyn
 
 test('unindexed alternate alias does not block original plus independently found localized title',async()=>{const get=async path=>!path.startsWith('search/')?card:path.includes(encodeURIComponent('Другое название'))?{page:1,total_pages:0,total_results:0,results:[]}:{page:1,total_pages:1,total_results:1,results:[card]};const r=await core.resolve(item,detail,get,()=>true);assert.equal(r.media,'tmdb:movie:100');});
 test('all localized aliases missing from search cannot auto approve title alone',async()=>{const get=async path=>!path.startsWith('search/')?card:path.includes(encodeURIComponent('Original Film'))?{page:1,total_pages:1,total_results:1,results:[card]}:{page:1,total_pages:0,total_results:0,results:[]};assert.equal(await core.resolve(item,detail,get,()=>true),null);});
+
+test('cross-script director names do not contradict otherwise exact bilingual identity',async()=>{
+ const r=await f({detail:{directors:['Мервин ЛеРой'],runtime:138},full:{runtime:138,credits:{crew:[{job:'Director',name:'Mervyn LeRoy',original_name:'Mervyn LeRoy'}]}}}).run();
+ assert.equal(r.method,'original_local_year');
+});
+test('uncomparable director alone cannot corroborate original title',async()=>{
+ assert.equal(await f({item:{title:'Original Film'},detail:{directors:['Мервин ЛеРой'],runtime:138},full:{runtime:138,credits:{crew:[{job:'Director',name:'Mervyn LeRoy'}]}}}).run(),null);
+});
+test('exact original and RU translation plus matching runtime when alias search is empty',async()=>{
+ const get=async(path,lang)=>{
+   if(!path.startsWith('search/')){assert.equal(lang,'ru-RU');return {...card,title:'Original Film',runtime:138,translations:{translations:[{iso_639_1:'ru',data:{title:'Русское название'}}]}};}
+   if(path.includes(encodeURIComponent('Original Film'))){assert.equal(lang,'en-US');return {page:1,total_pages:1,total_results:1,results:[{...card,title:'Original Film'}]};}
+   assert.equal(lang,'ru-RU');return {page:1,total_pages:0,total_results:0,results:[]};
+ };
+ const r=await core.resolve(item,{...detail,runtime:138},get,()=>true);assert.equal(r.method,'original_local_runtime');
+ assert.equal(await core.resolve(item,detail,get,()=>true),null);
+});
+test('specific refusal codes for incomplete results, conflicts and missing source metadata',async()=>{
+ let reason;
+ const run=(d,get)=>core.resolve(item,d,get,()=>true,x=>reason=x);
+ assert.equal(await run({...detail,imdbConflict:true},async()=>{throw Error('must not fetch');}),null);assert.equal(reason,'imdb_conflict');
+ assert.equal(await run(detail,async()=>({page:1,total_pages:1,total_results:2,results:[card]})),null);assert.equal(reason,'search_incomplete');
+ assert.equal(await run({...detail,directors:['Другой режиссёр']},async p=>p.startsWith('search/')?{page:1,total_pages:1,total_results:1,results:[card]}:{...card,credits:{crew:[{job:'Director',name:'Мервин ЛеРой'}]}}),null);assert.equal(reason,'director_conflict');
+});
