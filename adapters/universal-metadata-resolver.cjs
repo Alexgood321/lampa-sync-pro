@@ -14,7 +14,14 @@ function createMetadataResolver(){
     const latin=/[a-z\u00c0-\u024f]/i.test(v),cyr=/[\u0400-\u052f]/.test(v);
     return latin&&!cyr?"latin":cyr&&!latin?"cyrillic":"";
   }
-  async function resolve(item,detail,get,valid,report){
+  function enrichHistoryItem(item,detail){
+    if(!item||!detail||detail.identityVerified!==true||detail.sourceId!==item.sourceId)return null;
+    const k=["movie","tv"].includes(detail.kind)?detail.kind:"";
+    const y=/^(19|20)\d{2}$/.test(detail.year||"")?detail.year:"";
+    if(k&&item.kind&&k!==item.kind||y&&item.year&&y!==item.year)return null;
+    return {...item,kind:item.kind||k,year:item.year||y};
+  }
+  async function resolve(item,detail,get,valid,report,allowAliasRecovery){
     function fail(code){if(typeof report==="function")report(code);return null;}
     if(!valid())return fail("scope_changed");
     if(!item||!detail||detail.identityVerified!==true||detail.sourceId!==item.sourceId)return fail("source_identity_missing");
@@ -51,11 +58,12 @@ function createMetadataResolver(){
       }
       if(received!==total)return fail('search_incomplete');
       if(matched.size>1)return fail('multiple_exact_matches');
-      if(norm(q)===original){if(matched.size!==1)return fail('original_not_found');originalHit=true;}
+      if(norm(q)===original){if(matched.size!==1&&!allowAliasRecovery)return fail('original_not_found');originalHit=matched.size===1;}
       else if(matched.size===1)aliasHit=true;
     }
     if(!valid())return fail("scope_changed");
-    if(hits.size!==1||!originalHit)return fail("multiple_exact_matches");
+    if(hits.size===0)return fail("original_not_found");
+    if(hits.size!==1)return fail("multiple_exact_matches");
     const [id,hit]=[...hits][0];
     const full=await get(kind+"/"+id+"?append_to_response=external_ids,credits,alternative_titles,translations","ru-RU");
     if(!valid()||!full||cardId(full)!==id||yearOf(full,kind)!==item.year||origOf(full,kind)!==original||
@@ -85,9 +93,10 @@ function createMetadataResolver(){
     // When a local search alias is not indexed, exact localized metadata
     // on the full card plus a matching duration can corroborate the unique
     // original-title search. An incomplete search or conflicting ID still fails.
+    if(!originalHit&&!(allowAliasRecovery&&aliasHit&&localMatch&&(runtimeMatch||directorMatch)))return fail("original_not_found");
     if(!(localMatch&&(aliasHit||runtimeMatch))&&!(directorMatch&&runtimeMatch))return fail("corroboration_missing");
     return {card:full,kind:kind,media:"tmdb:"+kind+":"+id,method:localMatch&&aliasHit?"original_local_year":localMatch&&runtimeMatch?"original_local_runtime":"original_director_runtime"};
   }
-  return Object.freeze({resolve});
+  return Object.freeze({resolve,enrichHistoryItem});
 }
 module.exports=createMetadataResolver();

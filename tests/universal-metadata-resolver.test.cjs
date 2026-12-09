@@ -45,3 +45,16 @@ test('specific refusal codes for incomplete results, conflicts and missing sourc
  assert.equal(await run(detail,async()=>({page:1,total_pages:1,total_results:2,results:[card]})),null);assert.equal(reason,'search_incomplete');
  assert.equal(await run({...detail,directors:['Другой режиссёр']},async p=>p.startsWith('search/')?{page:1,total_pages:1,total_results:1,results:[card]}:{...card,credits:{crew:[{job:'Director',name:'Мервин ЛеРой'}]}}),null);assert.equal(reason,'director_conflict');
 });
+
+test('verified detail fills missing type/year but never overrides conflicting source evidence',()=>{
+ assert.equal(core.enrichHistoryItem({...item,kind:'',year:''},{...detail,kind:'movie',year:'2026'}).kind,'movie');
+ assert.equal(core.enrichHistoryItem({...item,kind:'',year:''},{...detail,kind:'movie',year:'2026'}).year,'2026');
+ assert.equal(core.enrichHistoryItem(item,{...detail,kind:'tv',year:'2026'}),null);
+ assert.equal(core.enrichHistoryItem(item,{...detail,kind:'movie',year:'2025'}),null);
+});
+test('unindexed original query requires exact alias plus independent corroboration',async()=>{
+ const get=async p=>!p.startsWith('search/')?{...card,runtime:100}:p.includes(encodeURIComponent('Original Film'))?{page:1,total_pages:0,total_results:0,results:[]}:{page:1,total_pages:1,total_results:1,results:[card]};
+ assert.equal(await core.resolve(item,detail,get,()=>true,undefined,true),null);
+ const r=await core.resolve(item,{...detail,runtime:100},get,()=>true,undefined,true);
+ assert.equal(r.media,'tmdb:movie:100');
+});

@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.2.2';
+  var VERSION = '0.2.3';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3331,14 +3331,27 @@ function createReadAdapters(){
    if(version===null||!Array.isArray(r.bookmarks)||r.bookmarks.length>10000)fail("cub_dump_invalid");
    return {version,rows:r.bookmarks};
  }
- function targetReadback(raw,mediaKey,group){
+ function targetReadback(raw,mediaKey,group,expected){
    const m=typeof mediaKey==="string"&&mediaKey.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
    if(!m||!["book","wath","history","like"].includes(group))return {state:"unknown"};
    let d;try{d=cubDump(raw);}catch(_){return {state:"unknown"};}
    let matches=0;
+   const conflict=reason=>({state:"conflict",version:d.version,reason});
+   const norm=x=>typeof x==="string"?x.normalize("NFKC").toLowerCase().replace(/ё/g,"е").replace(/[^\p{L}\p{N}]/gu,""):"";
+   const legacy=group==="history"&&obj(expected)&&String(expected.id)===m[2]&&expected.source==="tmdb";
+   const tv=m[1]==="tv",orig=tv?"original_name":"original_title",local=tv?"name":"title",date=tv?"first_air_date":"release_date";
+   function legacyMatches(card){
+     if(!legacy||!obj(card)||![undefined,null,"","tmdb","cub"].includes(card.source))return false;
+     const other=tv?"original_title":"original_name",otherDate=tv?"release_date":"first_air_date";
+     if(card[other]||card[otherDate]||card.media_type&&card.media_type!==m[1]||card.type&&["movie","tv"].includes(card.type)&&card.type!==m[1])return false;
+     const year=String(card[date]||"").slice(0,4),wanted=String(expected[date]||"").slice(0,4);
+     if(!/^(19|20)\d{2}$/.test(year)||year!==wanted)return false;
+     const oldOriginal=norm(card[orig]),wantedOriginal=norm(expected[orig]);
+     if(oldOriginal)return !!wantedOriginal&&oldOriginal===wantedOriginal;
+     return ["tmdb","cub"].includes(card.source)&&norm(card[local]).length>=3&&norm(card[local])===norm(expected[local]);
+   }
    for(const row of d.rows){
-     if(!obj(row)||typeof row.type!=="string"||!row.type||
-        !["string","number"].includes(typeof row.card_id)||!String(row.card_id).trim())return {state:"unknown"};
+     if(!obj(row)||typeof row.type!=="string"||!row.type||!["string","number"].includes(typeof row.card_id)||!String(row.card_id).trim())return {state:"unknown"};
      let card=row.data;
      if(typeof card==="string"){try{card=JSON.parse(card);}catch(_){card=null;}}
      function alias(x){if(!["string","number"].includes(typeof x)||!String(x).trim())return "";const v=Number(x);return Number.isSafeInteger(v)&&v>0?String(v):"";}
@@ -3347,11 +3360,17 @@ function createReadAdapters(){
        if(!/^[1-9]\d{0,11}$/.test(id)&&(!obj(card)||!["string","number"].includes(typeof card.id)||!String(card.id).trim()))return {state:"unknown"};
        continue;
      }
-     const kind=obj(card)&&card.original_name&&!card.original_title?"tv":obj(card)&&card.original_title&&!card.original_name?"movie":"";
-     if(id!==m[2]||!obj(card)||String(card.id)!==m[2]||!["tmdb","cub"].includes(card.source)||kind!==m[1])return {state:"conflict",version:d.version};
+     if(id!==m[2]||!obj(card)||String(card.id)!==m[2])return conflict("readback_conflict_alias");
+     const kind=card.original_name&&!card.original_title?"tv":card.original_title&&!card.original_name?"movie":"";
+     if(kind&&kind!==m[1])return conflict("readback_conflict_type");
+     if(!["tmdb","cub"].includes(card.source)){
+       if(![undefined,null,""].includes(card.source))return conflict("readback_conflict_source");
+       if(!legacyMatches(card))return conflict("readback_conflict_legacy");
+     }else if(kind!==m[1]&&!legacyMatches(card))return conflict("readback_conflict_type");
+     if(legacy&&(card.media_type&&card.media_type!==m[1]||card.type&&["movie","tv"].includes(card.type)&&card.type!==m[1]))return conflict("readback_conflict_type");
      if(row.type===group)matches++;
    }
-   return {state:matches>1?"conflict":matches===1?"present":"absent",version:d.version};
+   return matches>1?conflict("readback_conflict_duplicate"):{state:matches===1?"present":"absent",version:d.version};
  }
  async function cubProbe({get,context,cardKey=null,timeline=false}){
    if(cardKey!==null&&(typeof cardKey!=="string"||!/^(movie|tv)_[1-9]\d{0,11}$/.test(cardKey)))fail("card_key_invalid");
@@ -3415,7 +3434,7 @@ function createExecutor(readback){
      if(!same())throw Error("scope_changed");
      let raw;try{raw=await cub.dump();}catch(e){if(!same())throw Error("scope_changed");return {state:"unknown",reason:e&&e.message==="cub_read_timeout"?"readback_timeout":"readback_dump_failed"};}
      if(!same())throw Error("scope_changed");
-     return readback(raw,media,group);
+     return readback(raw,media,group,safe);
    }
    function validRevision(v){return Number.isSafeInteger(v)&&v>=0;}
    try{
@@ -3425,7 +3444,7 @@ function createExecutor(readback){
      fence=claim.fence;
      const before=await observe();
      if(!["present","absent"].includes(before.state)||!validRevision(before.version)){
-       const reason=before.state==="conflict"?"readback_conflict":before.reason||
+       const reason=before.state==="conflict"?(group==="history"&&before.reason?before.reason:"readback_conflict"):before.reason||
          (["present","absent"].includes(before.state)?"readback_revision_invalid":"readback_unknown");
        let deferred=false;
        if(group==="history"){
@@ -3471,7 +3490,14 @@ function createMetadataResolver(){
     const latin=/[a-z\u00c0-\u024f]/i.test(v),cyr=/[\u0400-\u052f]/.test(v);
     return latin&&!cyr?"latin":cyr&&!latin?"cyrillic":"";
   }
-  async function resolve(item,detail,get,valid,report){
+  function enrichHistoryItem(item,detail){
+    if(!item||!detail||detail.identityVerified!==true||detail.sourceId!==item.sourceId)return null;
+    const k=["movie","tv"].includes(detail.kind)?detail.kind:"";
+    const y=/^(19|20)\d{2}$/.test(detail.year||"")?detail.year:"";
+    if(k&&item.kind&&k!==item.kind||y&&item.year&&y!==item.year)return null;
+    return {...item,kind:item.kind||k,year:item.year||y};
+  }
+  async function resolve(item,detail,get,valid,report,allowAliasRecovery){
     function fail(code){if(typeof report==="function")report(code);return null;}
     if(!valid())return fail("scope_changed");
     if(!item||!detail||detail.identityVerified!==true||detail.sourceId!==item.sourceId)return fail("source_identity_missing");
@@ -3508,11 +3534,12 @@ function createMetadataResolver(){
       }
       if(received!==total)return fail('search_incomplete');
       if(matched.size>1)return fail('multiple_exact_matches');
-      if(norm(q)===original){if(matched.size!==1)return fail('original_not_found');originalHit=true;}
+      if(norm(q)===original){if(matched.size!==1&&!allowAliasRecovery)return fail('original_not_found');originalHit=matched.size===1;}
       else if(matched.size===1)aliasHit=true;
     }
     if(!valid())return fail("scope_changed");
-    if(hits.size!==1||!originalHit)return fail("multiple_exact_matches");
+    if(hits.size===0)return fail("original_not_found");
+    if(hits.size!==1)return fail("multiple_exact_matches");
     const [id,hit]=[...hits][0];
     const full=await get(kind+"/"+id+"?append_to_response=external_ids,credits,alternative_titles,translations","ru-RU");
     if(!valid()||!full||cardId(full)!==id||yearOf(full,kind)!==item.year||origOf(full,kind)!==original||
@@ -3542,10 +3569,11 @@ function createMetadataResolver(){
     // When a local search alias is not indexed, exact localized metadata
     // on the full card plus a matching duration can corroborate the unique
     // original-title search. An incomplete search or conflicting ID still fails.
+    if(!originalHit&&!(allowAliasRecovery&&aliasHit&&localMatch&&(runtimeMatch||directorMatch)))return fail("original_not_found");
     if(!(localMatch&&(aliasHit||runtimeMatch))&&!(directorMatch&&runtimeMatch))return fail("corroboration_missing");
     return {card:full,kind:kind,media:"tmdb:"+kind+":"+id,method:localMatch&&aliasHit?"original_local_year":localMatch&&runtimeMatch?"original_local_runtime":"original_director_runtime"};
   }
-  return Object.freeze({resolve});
+  return Object.freeze({resolve,enrichHistoryItem});
 }
     /* UNIVERSAL_METADATA_END */
     var metadataResolver=createMetadataResolver();
@@ -3619,11 +3647,16 @@ function createMetadataResolver(){
       var r=await cloud(c,'seed',snapshotSeed(raw));
       if(r.status!=='seeded')throw Error('cloud_'+r.status);
     }
-    async function resolveExternal(c,item,validate,readEvidence){
+    async function resolveExternal(c,item,validate,readEvidence,historyOnly){
       validate=validate||function(){return validObserved(c,item.sourceId);};readEvidence=readEvidence||c.adapter.evidence;
       if(!validate()||!readEvidence)return null;
       var detail=await bounded(readEvidence(item.sourceId),24000,'source_detail_timeout');
       if(!validate()||!detail||detail.sourceId!==item.sourceId)throw Error('source_member_unverified');
+      if(historyOnly){
+        var enriched=metadataResolver.enrichHistoryItem(item,detail);
+        if(!enriched)return {detail:detail,match:null,identityConflict:true};
+        item=enriched;
+      }
       var ext=detail.imdbId;
       if(detail.identityVerified!==true||detail.imdbConflict!==false||!/^tt\d{7,12}$/.test(String(ext||'')))return {detail:detail,match:null};
       var found=await tmdb(c,'find/'+ext+'?external_source=imdb_id');
@@ -3956,7 +3989,7 @@ function createHistoryObservation(){
       if(!hContext(c))throw Error('scope_changed');
       if(r.status==='import_none'){historyImport=null;historyImportContext=null;return null;}
       if(r.status!=='import_status'||!['requested','running','paused'].includes(r.phase)||
-         !Number.isSafeInteger(r.total)||r.total<0||r.total>3000||!r.counts||!Array.isArray(r.work)||r.work.length>3||
+         !Number.isSafeInteger(r.total)||r.total<0||r.total>3000||!r.counts||!Array.isArray(r.work)||r.work.length>6||
          !Array.isArray(r.review)||r.review.length>20)throw Error('history_'+r.status);
       historyImport=r;historyImportContext=c;return r;
     }
@@ -3970,9 +4003,10 @@ function createHistoryObservation(){
       try{await hCloud(c,'import_feedback',{source_id:id,reason:/^[a-z_]{1,60}$/.test(code)?code:'mapping_error'});}catch(ignore){}
     }
     async function hImportBatch(c,next){
-      var job=await hImport(c,'import_work');
+      var job=await hImport(c,'import_work',{batch_size:6,repair_revision:c.adapter.historyEvidenceRevision===2?3:0});
       if(!job||job.phase!=='running')return;
-      for(var i=0;i<job.work.length;i++){
+      var deadline=Date.now()+90000;
+      for(var i=0;i<job.work.length&&Date.now()<deadline;i++){
         var id=job.work[i];
         if(typeof id!=='string'||!(/^[1-9]\d{0,11}$/).test(id)||!hValid(c,id))continue;
         var item=next.rows.find(function(r){return r.sourceId===id;});if(!item)continue;
@@ -3983,7 +4017,7 @@ function createHistoryObservation(){
             var reason=match.reason||(match.conflict?'mapping_conflict':'corroboration_missing');
             await hImportFeedback(c,id,reason);
           }
-        }catch(e){await hImportFeedback(c,id,errorCode(e));}
+        }catch(e){var code=errorCode(e);await hImportFeedback(c,id,code);if(/timeout|deadline|cloud_rpc_failed|source_detail_failed/.test(code))break;}
       }
     }
     async function hImportMenu(action){
@@ -4020,11 +4054,13 @@ function createHistoryObservation(){
         return {match:card,evidence:existing.evidence,externalId:existing.external_id||null};
       }
       if(existing.status!=='not_found')throw Error('history_'+existing.status);
-      var r=await resolveExternal(c,item,validate,c.adapter.historyEvidence);
+      var r=await resolveExternal(c,item,validate,c.adapter.historyEvidence,true);
       if(r&&r.match)return {match:r.match,evidence:'verified_external_id',externalId:r.externalId};
       var detail=r&&r.detail;
+      if(r&&r.identityConflict)return {match:null,detail:detail,reason:'mapping_conflict',conflict:true};
+      if(detail){var enriched=metadataResolver.enrichHistoryItem(item,detail);if(!enriched)return {match:null,detail:detail,reason:'mapping_conflict',conflict:true};item=enriched;}
       var reason='source_identity_missing';
-      var md=detail&&await metadataResolver.resolve(item,detail,function(path,lang){return tmdb(c,path,{langs:lang||'ru-RU'});},validate,function(code){reason=code;});
+      var md=detail&&await metadataResolver.resolve(item,detail,function(path,lang){return tmdb(c,path,{langs:lang||'ru-RU'});},validate,function(code){reason=code;},true);
       var match=md&&canon(md.card,md.kind);
       if(match&&match.media===md.media&&validate())return {match:match,evidence:'matched_metadata',externalId:null};
       return {match:null,detail:detail,reason:reason};
@@ -4043,8 +4079,9 @@ function createHistoryObservation(){
     async function hDrain(c){
       var jobs=await hCloud(c,'work');
       if(jobs.status!=='work'||!Array.isArray(jobs.items))throw Error('history_work_failed');
-      var processed=0,rotate=[],blocked=false;
-      for(var n=0;n<Math.min(100,jobs.items.length)&&processed<3;n++){
+      var processed=0,rotate=[],blocked=false,deadline=Date.now()+90000;
+      var max=hImportActive()?6:3;
+      for(var n=0;n<Math.min(100,jobs.items.length)&&processed<max&&Date.now()<deadline;n++){
         try{
         var j=jobs.items[n],m=j&&typeof j.media_key==='string'&&j.media_key.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
         if(!m||!hContext(c))continue;
@@ -4158,7 +4195,7 @@ function createHistoryObservation(){
         await hTelemetry(c,'finish',cycleResult);
         await hHealth(c);
         historyBusy=false;
-        var delay=historyRequested?RETRY_BUSY:historyFailures?Math.min(600000,60000*Math.pow(2,Math.min(historyFailures-1,4))):hImportActive()?60000:HISTORY_INTERVAL;
+        var delay=historyRequested?RETRY_BUSY:historyFailures?Math.min(600000,60000*Math.pow(2,Math.min(historyFailures-1,4))):hImportActive()?45000:HISTORY_INTERVAL;
         hSchedule(delay,historyRequested?'waiting_busy':historyFailures?'retry_error':'scheduled');
         if(show&&!STOPPED)hReport();
       }
