@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.2.5';
+  var VERSION = '0.2.6';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3279,15 +3279,23 @@ function createReadAdapters(){
    return raw;
  }
  function kp(raw){const r=parse(raw);if(n(r.status)!==200)fail("provider_rejected");return r;}
- function page(raw,list,wanted){
+ function page(raw,list,wanted,knownCount=null){
    const r=kp(raw),p=r.pagination;
    if(!Array.isArray(r[list])||!obj(p))fail("pagination_unverified");
-   const total=n(p.total,10000),current=pos(p.current),size=pos(p.perpage),count=n(p.total_items,20000);
-   if(total===null||current!==wanted||!size||size>1000||count===null||
-      (total!==Math.ceil(count/size)&&!(count===0&&total===1))||wanted>Math.max(1,total))fail("pagination_invalid");
+   const reported=n(p.total,20000),current=pos(p.current),size=pos(p.perpage);
+   // Folder lists have an independently declared cardinality. Some versions
+   // of the bookmark endpoint omit total_items. Do not invent a history count.
+   const supplied=p.total_items!==undefined&&p.total_items!==null;
+   const count=supplied?n(p.total_items,20000):knownCount;
+   if(reported===null||current!==wanted||!size||size>1000||count===null||
+      (knownCount!==null&&count!==knownCount))fail("pagination_invalid");
+   const total=Math.ceil(count/size);
+   // Accept total as page count or item count only when independently
+   // corroborated by the count and exact per-page cardinality.
+   if((reported!==total&&reported!==count&&!(count===0&&reported===1))||wanted>Math.max(1,total))fail("pagination_invalid");
    const expected=count===0?0:Math.min(size,count-(wanted-1)*size);
    if(r[list].length!==expected)fail("page_incomplete");
-   return {rows:r[list],total,current,size,count};
+   return {rows:r[list],total,current,size,count,reported};
  }
  function kpItem(row){
    if(!obj(row)||!pos(row.id)||typeof row.type!=="string"||!row.type||row.type.length>40)fail("item_invalid");
@@ -3327,14 +3335,14 @@ function createReadAdapters(){
    function unique(rows){return rows.map(normalize);}
    function key(x){return list==="history"?JSON.stringify([x.sourceId,x.mediaId,x.firstSeen,x.lastSeen,x.counter]):x.sourceId;}
    for(let i=1;i<=max;i++){
-     const p=page(await read(path,{page:i,perpage}),list,i);
+     const p=page(await read(path,{page:i,perpage}),list,i,opts.knownCount==null?null:opts.knownCount);
      if(!first){first=p;if(p.total>max||p.count>2000)fail("scan_limit");}
-     if(first.total!==p.total||first.count!==p.count||first.size!==p.size)fail("scan_changed");
+     if(first.total!==p.total||first.count!==p.count||first.size!==p.size||first.reported!==p.reported)fail("scan_changed");
      for(const x of unique(p.rows)){const k=key(x);if(seen.has(k))fail("duplicate_page_row");seen.add(k);all.push(x);}
      if(i===Math.max(1,p.total)){
        if(all.length!==p.count)fail("scan_incomplete");
-       const again=page(await read(path,{page:1,perpage}),list,1);
-       if(again.total!==first.total||again.count!==first.count||again.size!==first.size||
+       const again=page(await read(path,{page:1,perpage}),list,1,opts.knownCount==null?null:opts.knownCount);
+       if(again.total!==first.total||again.count!==first.count||again.size!==first.size||again.reported!==first.reported||
           JSON.stringify(unique(again.rows))!==JSON.stringify(unique(first.rows)))fail("scan_changed");
        return all;
      }
@@ -3354,8 +3362,8 @@ function createReadAdapters(){
      const path="bookmarks/"+id,raw=kp(await g.read(path,{page:1,perpage:50}));
      if(!obj(raw.folder)||String(pos(raw.folder.id))!==id||!Array.isArray(raw.items))fail("folder_mismatch");
      let rows;
-     if(obj(raw.pagination)){
-       rows=await collectPages(async(p,q)=>{const r=kp(await g.read(p,q));if(!obj(r.folder)||String(pos(r.folder.id))!==id)fail("folder_mismatch");return r;},path,"items",kpItem,{maxPages});
+     if(obj(raw.pagination)&&raw.items.length!==f.count){
+       rows=await collectPages(async(p,q)=>{const r=kp(await g.read(p,q));if(!obj(r.folder)||String(pos(r.folder.id))!==id)fail("folder_mismatch");return r;},path,"items",kpItem,{maxPages,knownCount:f.count});
      }else{
        // Documentation also describes an unpaginated folder result. Count and a
        // second read are required; never infer completeness from a short page.
@@ -4680,13 +4688,20 @@ function createKinoImportPlan(){
     async function kpPrepare(){
       if(kpScanning||kpBusy)return;
       kpScanning=true;
+      var lastPage=null;
+      function safeNumber(v){return (typeof v==='number'||typeof v==='string')&&/^\d{1,8}$/.test(String(v))?String(v):'нет';}
+      function describe(path,params,r){
+        if(path!=='history'&&!/^bookmarks\/\d+$/.test(path))return;
+        var p=r&&r.pagination||{},list=path==='history'?r&&r.history:r&&r.items;
+        lastPage={collection:path==='history'?'История':'Папка избранного',page:safeNumber(params&&params.page),current:safeNumber(p.current),total:safeNumber(p.total),perpage:safeNumber(p.perpage),count:safeNumber(p.total_items),rows:Array.isArray(list)?String(list.length):'нет'};
+      }
       try{
         var c=await kpOpen(),existing=await kpRpc(c,'status');
         if(existing.status!=='import_none'){kpLast=existing.status;return kpShow(c,existing);}
         var raw=await kpGet(c,'bookmarks');
         if(Number(raw&&raw.status)!==200||!Array.isArray(raw.items)||raw.items.length>10)throw Error('folder_scan_limit');
         var ids=raw.items.map(function(f){return String(f&&f.id||'');});
-        var scan=await cubReader.kinoPubRead({get:function(p,q){return kpGet(c,p,q);},context:function(){return kpSame(c)?{scope:c.sourceScope,session:c.sourceSession}:null;},selectedFolders:ids,history:true,maxPages:20});
+        var scan=await cubReader.kinoPubRead({get:async function(p,q){var r=await kpGet(c,p,q);describe(p,q,r);return r;},context:function(){return kpSame(c)?{scope:c.sourceScope,session:c.sourceSession}:null;},selectedFolders:ids,history:true,maxPages:20});
         var got=scan.folders.map(function(f){return f.id;}).sort();
         if(JSON.stringify(got)!==JSON.stringify(ids.slice().sort()))throw Error('folder_scan_changed');
         var items=kpPlan.plan(scan),b=items.filter(function(x){return x.target_group==='book';}).length,h=items.length-b;
@@ -4698,7 +4713,17 @@ function createKinoImportPlan(){
             var r=await kpRpc(c,'start',{items:items});if(r.status!=='import_status')throw Error(r.status);
             kpEnable(true);kpSchedule(1000);kpShow(c,r);
           }catch(e){note('KinoPub: '+errorCode(e));}}});
-      }catch(e){kpLast=errorCode(e);note('KinoPub: '+kpLast+'; импорт не запущен');}
+      }catch(e){kpLast=errorCode(e);
+        if(lastPage&&L.Select&&typeof L.Select.show==='function'){
+          L.Select.show({title:'KinoPub: импорт не запущен',items:[
+            {title:'Ошибка: '+kpLast},
+            {title:lastPage.collection+' · запрос страницы '+lastPage.page},
+            {title:'current: '+lastPage.current+' · total: '+lastPage.total},
+            {title:'perpage: '+lastPage.perpage+' · total_items: '+lastPage.count},
+            {title:'Получено строк: '+lastPage.rows}
+          ]});
+        }else note('KinoPub: '+kpLast+'; импорт не запущен');
+      }
       finally{kpScanning=false;}
     }
     function kpShow(c,r){

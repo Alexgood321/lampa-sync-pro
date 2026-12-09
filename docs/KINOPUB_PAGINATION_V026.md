@@ -1,0 +1,3 @@
+# KinoPub 0.2.6 pagination compatibility
+
+Folder count from the authenticated folder listing is independent evidence when total_items is absent. Complete unpaginated folder responses require stable duplicate read and exact folder count. Paginated response total may be a page count or item count only if consistent with count/size and every page's exact cardinality. History still requires a valid explicit total_items. Missing/inconsistent evidence fails closed. On scan error the client shows safe numeric pagination metadata and collection type, no titles or tokens. No changes to database, queue, CUB writes or existing import. Live account shape must still be verified.
