@@ -1,7 +1,7 @@
 name: Lampa Sync Pro · plugin smoke
 on:
   push:
-    branches: [main, feature/universal-observation-report-20261208, feature/universal-scan-feedback-20261208, feature/universal-cloud-delivery-20261208, feature/universal-auto-mapping-20261208, feature/universal-history-20261208, feature/universal-history-row-accounting-20261208, feature/universal-history-delta-20261209, feature/universal-history-stable-quarantine-20261209, feature/universal-metadata-locale-20261209]
+    branches: [main, feature/universal-observation-report-20261208, feature/universal-scan-feedback-20261208, feature/universal-cloud-delivery-20261208, feature/universal-auto-mapping-20261208, feature/universal-history-20261208, feature/universal-history-row-accounting-20261208, feature/universal-history-delta-20261209, feature/universal-history-stable-quarantine-20261209, feature/universal-metadata-locale-20261209, feature/universal-history-independent-timer-20261209]
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'

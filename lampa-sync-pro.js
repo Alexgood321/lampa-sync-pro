@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.38-pilot | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.39-pilot | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.38';
+  var VERSION = '0.1.39';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3129,7 +3129,7 @@ function selectResume(snapshot,media,approval,owner,device){
   // never treated as confirmed mappings or replayed as a bulk import.
   var universalFavorites=(function(){
     var KEY='lsp_universal_favorites_observation_v1',running=false,timer=null,last='off',lastAt=0,showWhenDone=false,startedAt=0,sourceJob=null;
-    var INTERVAL=10*60*1000,SOURCE_LIMIT=180000,CUB_LIMIT=20000;
+    var INTERVAL=10*60*1000,SOURCE_LIMIT=180000,CUB_LIMIT=20000,RETRY_BUSY=15000,RETRY_CONTEXT=60000;
     function bounded(job,ms,code){
       return new Promise(function(resolve,reject){
         var settled=false,t=setTimeout(function(){if(!settled){settled=true;reject(Error(code));}},ms);
@@ -3177,11 +3177,14 @@ function selectResume(snapshot,media,approval,owner,device){
       if(win.localStorage.getItem(KEY)!==raw)throw Error('journal_write_failed');
     }
     function clearTimer(){if(timer)clearTimeout(timer);timer=null;}
-    function schedule(){
+    function schedule(delay){
       clearTimer();
       if(STOPPED)return;
       var d;try{d=read();}catch(ignore){last='journal_invalid';return;}
-      if(d&&d.enabled)timer=setTimeout(function(){timer=null;scan(false);},INTERVAL);
+      if(d&&d.enabled)timer=setTimeout(function(){timer=null;scan(false);},delay==null?INTERVAL:delay);
+      // Ensure the independent history timer exists; never reset its deadline
+      // merely because the favorites scan completed or failed.
+      ensureHistorySchedule();
     }
     function errorCode(e){
       var s=String(e&&e.message||'source_error');
@@ -3759,12 +3762,12 @@ function createMetadataResolver(){
       if(!c||!d||!d.enabled||!d.baseline||!c.adapter.evidence||JSON.stringify(d.binding)!==JSON.stringify(binding(c)))
         return note('Universal Sync: сначала выполни базовую сверку с HDRezka 1.7.20');
       if(d.deliveryEnabled===true){
-        d.deliveryEnabled=false;saveJournal(d);deliveryStatus='off';
+        d.deliveryEnabled=false;saveJournal(d);deliveryStatus='off';hCancel();
         cloud(c,'pause').catch(function(){});note('Universal Sync: доставка выключена');return;
       }
       L.Select.show({title:'Universal Sync · Включить доставку избранного в CUB',items:[{title:'Отмена'},{title:'Включить: только новые закладки, автоматическое точное сопоставление; спорные вручную',enable:true}],
         onSelect:async function(x){
-          if(!x||!x.enable||running||deliveryBusy||!same(c))return;
+          if(!x||!x.enable||running||deliveryBusy||historyBusy||sourceJob||historyJob||!same(c))return;
           deliveryBusy=true;note('Universal Sync: подключаем облачную очередь');
           try{
             var r=await cloud(c,'bind');if(r.status!=='bound')throw Error('cloud_'+r.status);
@@ -3852,11 +3855,76 @@ function createHistoryObservation(){
 }
     /* UNIVERSAL_HISTORY_END */
     var historyCore=createHistoryObservation(),HKEY='lsp_universal_history_observation_v1',historyBusy=false,historyJob=null,historyStatus='off',historyServer=null,historyEligible=null,historyCtx=null,historyAt=0,historyDetailed=null,historyDiagnostics=null,historyProof=null,historyMatchReasons=Object.create(null);
+    var historyTimer=null,historyNextAt=0,historyAttemptAt=0,historyScheduleState='off',historyRequested=false,historyStopped=false;
     function hRead(){var raw=win.localStorage.getItem(HKEY);return raw===null?null:historyCore.validate(JSON.parse(raw));}
     function hSave(d){historyCore.validate(d);var raw=JSON.stringify(d);if(raw.length>4000000)throw Error('history_journal_limit');win.localStorage.setItem(HKEY,raw);if(win.localStorage.getItem(HKEY)!==raw)throw Error('history_journal_write');}
     function hContext(c){
       if(!same(c)||!deliveryContext(c))return false;
       try{var d=hRead();return !!d&&d.enabled&&JSON.stringify(d.binding)===JSON.stringify(binding(c));}catch(ignore){return false;}
+    }
+    function hConfigured(){
+      if(STOPPED||historyStopped)return false;
+      try{
+        var d=hRead(),f=read();
+        return !!d&&d.enabled&&!!f&&f.enabled&&f.deliveryEnabled===true&&JSON.stringify(d.binding)===JSON.stringify(f.binding);
+      }catch(ignore){return false;}
+    }
+    function hClearTimer(){
+      if(historyTimer!==null)clearTimeout(historyTimer);
+      historyTimer=null;historyNextAt=0;
+    }
+    function hCancel(){
+      hClearTimer();historyRequested=false;historyScheduleState='off';
+    }
+    function hSchedule(delay,reason){
+      hClearTimer();
+      if(!hConfigured()){historyRequested=false;historyScheduleState='off';return;}
+      historyNextAt=Date.now()+delay;historyScheduleState=reason||'scheduled';
+      historyTimer=setTimeout(function(){
+        historyTimer=null;historyNextAt=0;hRun(false);
+      },delay);
+    }
+    function ensureHistorySchedule(){
+      if(!hConfigured()){hCancel();return;}
+      if(historyTimer===null&&!historyBusy&&!historyJob)hSchedule(1000,'startup');
+    }
+    function hRun(show){
+      if(STOPPED||historyStopped)return;
+      if(!hConfigured()){
+        hCancel();
+        if(show)note('Universal Sync: сначала включи наблюдение истории и доставку избранного');
+        return;
+      }
+      if(show)historyRequested=true;
+      if(running||deliveryBusy||historyBusy||sourceJob||historyJob){
+        hSchedule(RETRY_BUSY,'waiting_busy');
+        if(show)note('Universal Sync: проверка истории поставлена в очередь');
+        return;
+      }
+      if(!historyRequested&&win.document&&win.document.visibilityState==='hidden'){
+        hSchedule(RETRY_CONTEXT,'hidden');return;
+      }
+      var c=context();
+      if(!c||!hContext(c)||!c.adapter.history||!c.adapter.historyEvidence){
+        hSchedule(RETRY_CONTEXT,'waiting_context');
+        if(show)note('Universal Sync: проверка истории отложена, нет подключения');
+        return;
+      }
+      var requested=historyRequested;
+      historyRequested=false;hClearTimer();
+      historyAttemptAt=Date.now();historyScheduleState='running';
+      hCycle(c,null,requested);
+    }
+    function hForeground(){
+      if(!hConfigured()){hCancel();return;}
+      if(historyBusy||historyJob)return;
+      if(historyTimer===null||historyNextAt<=Date.now()||historyScheduleState==='hidden'||historyScheduleState==='waiting_context')hRun(false);
+    }
+    function hTime(ms){
+      if(!Number.isFinite(ms)||ms<=0)return 'нет';
+      var date=new Date(ms);
+      function two(x){return ('0'+x).slice(-2);}
+      return two(date.getDate())+'.'+two(date.getMonth()+1)+' '+two(date.getHours())+':'+two(date.getMinutes())+':'+two(date.getSeconds());
     }
     function hValid(c,id){
       return hContext(c)&&historyEligible&&historyEligible[id]===true&&historyCtx&&same(historyCtx)&&Date.now()-historyAt<15*60*1000;
@@ -3988,15 +4056,15 @@ function createHistoryObservation(){
         }
         if(safe)await hDrain(c);
       }catch(e){historyStatus=errorCode(e);historyEligible=null;historyCtx=null;}
-      finally{historyBusy=false;if(show&&!STOPPED)hReport();}
+      finally{
+        historyBusy=false;
+        hSchedule(historyRequested?RETRY_BUSY:INTERVAL,historyRequested?'waiting_busy':'scheduled');
+        if(show&&!STOPPED)hReport();
+      }
     }
-    function hManual(){
-      if(running||deliveryBusy||historyBusy||sourceJob||historyJob)return note('Universal Sync: сверка уже выполняется');
-      var c=context();if(!c||!hContext(c))return note('Universal Sync: сначала включи наблюдение истории');
-      hCycle(c,null,true);
-    }
+    function hManual(){hRun(true);}
     async function hReview(id){
-      if(running||deliveryBusy||historyBusy||!historyEligible)return note('Universal Sync: сначала выполни свежую сверку истории');
+      if(running||deliveryBusy||historyBusy||sourceJob||historyJob||!historyEligible)return note('Universal Sync: сначала выполни свежую сверку истории');
       var c=context();if(!c||!hValid(c,id))return note('Universal Sync: карточка не подтверждена свежей сверкой');
       var d=hRead(),item=d.pending.find(function(x){return x.sourceId===id;});if(!item)return;
       historyBusy=true;note('Universal Sync: проверяем соответствие истории');
@@ -4012,10 +4080,10 @@ function createHistoryObservation(){
         if(!hValid(c,id))return;
         var rows=choices.map(function(x,i){var card=x.match.card;return {title:(card.title||card.name)+' / '+(card.original_title||card.original_name)+' · TMDB '+card.id,index:i};});
         L.Select.show({title:'История · выбор соответствия TMDB',items:rows,onSelect:function(x){
-          if(!x||!Number.isInteger(x.index)||!choices[x.index]||!hValid(c,id)||running||deliveryBusy||historyBusy)return;
+          if(!x||!Number.isInteger(x.index)||!choices[x.index]||!hValid(c,id)||running||deliveryBusy||historyBusy||sourceJob||historyJob)return;
           var selected=choices[x.index];
           L.Select.show({title:'Добавить карточку в обычную историю CUB? Не подробный журнал.',items:[{title:'Отмена'},{title:'Подтвердить: '+item.title,approve:true}],onSelect:async function(a){
-            if(!a||!a.approve||running||deliveryBusy||historyBusy||!hValid(c,id))return;
+            if(!a||!a.approve||running||deliveryBusy||historyBusy||sourceJob||historyJob||!hValid(c,id))return;
             historyBusy=true;
             try{await hSeed(c,await freshCub(c));await hEnqueue(c,item,selected,'manual');await hDrain(c);}
             catch(e){historyStatus=errorCode(e);}
@@ -4031,11 +4099,11 @@ function createHistoryObservation(){
       try{
         d=hRead();if(d&&JSON.stringify(d.binding)!==JSON.stringify(binding(c)))throw Error('history_scope_changed');
         if(d&&d.enabled){
-          d.enabled=false;hSave(d);historyStatus='off';await hCloud(c,'pause');return hReport();
+          d.enabled=false;hSave(d);historyStatus='off';hCancel();await hCloud(c,'pause');return hReport();
         }
       }catch(e){return note('Universal Sync: '+errorCode(e));}
       L.Select.show({title:'История HDRezka · включить наблюдение',items:[{title:'Отмена'},{title:'Включить: первая сверка без импорта',approve:true}],onSelect:async function(a){
-        if(!a||!a.approve||running||deliveryBusy||historyBusy||!deliveryContext(c))return;
+        if(!a||!a.approve||running||deliveryBusy||historyBusy||sourceJob||historyJob||!deliveryContext(c))return;
         historyBusy=true;
         try{
           var r=await hCloud(c,'bind');if(r.status!=='bound')throw Error('history_'+r.status);
@@ -4044,7 +4112,7 @@ function createHistoryObservation(){
           next.enabled=true;hSave(next);historyServer=r;
         }catch(e){historyStatus=errorCode(e);note('Universal Sync: '+historyStatus);}
         finally{historyBusy=false;}
-        if(hContext(c))hCycle(c,null,true);
+        if(hContext(c))hRun(true);
       }});
     }
     function hAuto(){
@@ -4052,7 +4120,7 @@ function createHistoryObservation(){
       var c=context();if(!c||!hContext(c)||!historyServer||!historyServer.pilot)return note('Universal Sync: сначала подтверди доставку одной новой карточки истории');
       var on=historyServer.auto===true;
       L.Select.show({title:on?'Выключить автоматическую историю?':'Включить автоматическую обычную историю CUB?',items:[{title:'Отмена'},{title:on?'Выключить':'Включить только новые записи с подтверждённым появлением и соответствием',approve:true}],onSelect:async function(a){
-        if(!a||!a.approve||running||deliveryBusy||historyBusy||!hContext(c))return;
+        if(!a||!a.approve||running||deliveryBusy||historyBusy||sourceJob||historyJob||!hContext(c))return;
         historyBusy=true;
         try{var r=await hCloud(c,on?'disable_auto':'enable_auto');if(r.status!==(on?'auto_disabled':'auto_enabled'))throw Error('history_'+r.status);await hServer(c);}
         catch(e){historyStatus=errorCode(e);}
@@ -4071,6 +4139,11 @@ function createHistoryObservation(){
         {title:'Проверить историю сейчас',action:'scan'},
         {title:'Автоматическая обычная история: '+(historyServer&&historyServer.auto?'включена':'выключена'),action:'auto'},
         {title:'Статус: '+(historyStatus==='off'&&d&&d.enabled?'сверка после запуска ещё не завершена':historyStatus)},
+        {title:'Планировщик истории: '+({off:'выключен',startup:'запуск',scheduled:'активен',running:'сверка выполняется',waiting_busy:'ожидает освобождения источника',waiting_context:'ожидает подключения',hidden:'приложение неактивно'}[historyScheduleState]||historyScheduleState)},
+        {title:'Последняя попытка: '+hTime(historyAttemptAt)},
+        {title:'Последняя успешная сверка: '+hTime(d&&d.scannedAt)},
+        {title:'Следующая проверка: '+hTime(historyNextAt)},
+        {title:'Интервал истории: 10 мин после завершения; при занятости повтор через 15 сек.'},
         {title:'Базовая сверка: '+(d&&d.revision?'создана, без импорта':'не выполнена')},
         {title:'Записей «Досмотреть»: '+(d?d.rows.length:0)+' (не полный журнал)'},
         {title:'Записей с сезоном и серией: '+(d?d.rows.filter(function(x){return x.season!==null;}).length:0)},
@@ -4092,7 +4165,7 @@ function createHistoryObservation(){
         d.changes.slice(0,10).forEach(function(x){rows.push({title:'Изменение: '+x.title+(x.season!==null?' · S'+x.season+' E'+x.episode:'')+' · '+(x.dateLabel||'')});});
         d.rows.filter(function(x){return x.dateLabel;}).slice(0,3).forEach(function(x){rows.push({title:'Формат даты HD: '+x.dateLabel});});
       }
-      if(L.Select&&L.Select.show)L.Select.show({title:'Universal Sync · История просмотров',items:rows,onBeforeClose:function(){if(running||deliveryBusy||historyBusy||sourceJob||historyJob){note('Universal Sync: выполняется сверка; выбор пока недоступен');return false;}return true;},onSelect:function(x){if(!x)return;if(x.reviewId)hReview(x.reviewId);else if(x.action==='toggle')hToggle();else if(x.action==='scan')hManual();else if(x.action==='auto')hAuto();}});
+      if(L.Select&&L.Select.show)L.Select.show({title:'Universal Sync · История просмотров',items:rows,onSelect:function(x){if(!x)return;if(x.reviewId)hReview(x.reviewId);else if(x.action==='toggle')hToggle();else if(x.action==='scan')hManual();else if(x.action==='auto')hAuto();}});
     }
 
     function report(){
@@ -4124,7 +4197,7 @@ function createHistoryObservation(){
       if(running||deliveryBusy||historyBusy||historyJob)return note('Universal Sync: проверка уже выполняется');
       try{
         var d=read();
-        if(d&&d.enabled){d.enabled=false;saveJournal(d);clearTimer();last='off';return note('Universal Sync: автоматическое чтение выключено');}
+        if(d&&d.enabled){d.enabled=false;saveJournal(d);clearTimer();hCancel();last='off';return note('Universal Sync: автоматическое чтение выключено');}
         var c=context();
         if(!c)return note('Universal Sync: нужны авторизованные Sync Pro, CUB и HDRezka 1.7.19');
         if(d&&JSON.stringify(d.binding)!==JSON.stringify(binding(c)))return note('Universal Sync: привязка изменена; исходная сверка сохранена');
@@ -4133,7 +4206,7 @@ function createHistoryObservation(){
           {title:'Отмена',enable:false},
           {title:'Включить сверку всех коллекций HDRezka; ничего не импортировать',enable:true}
         ],onSelect:function(x){
-          if(!x||!x.enable||!same(c)||running)return;
+          if(!x||!x.enable||!same(c)||running||deliveryBusy||historyBusy||sourceJob||historyJob)return;
           try{
             var old=read();
             if(old&&JSON.stringify(old.binding)!==JSON.stringify(binding(c)))throw Error('scope_changed');
@@ -4149,7 +4222,7 @@ function createHistoryObservation(){
         if(show){showWhenDone=true;note('Universal Sync: сверка уже выполняется.');report();}
         return;
       }
-      if(deliveryBusy||historyBusy||historyJob){if(show)note('Universal Sync: доставка или история уже выполняется');schedule();return;}
+      if(deliveryBusy||historyBusy||historyJob){if(show)note('Universal Sync: доставка или история уже выполняется');schedule(RETRY_BUSY);return;}
       clearTimer();
       var d,c;
       showWhenDone=!!show;
@@ -4216,7 +4289,7 @@ function createHistoryObservation(){
           eligible=Object.create(null);Object.keys(items).forEach(function(k){eligible[k]=true;});eligibleContext=c;eligibleAt=Date.now();
         }
         if(next.deliveryEnabled)await processDelivery(c,raw);
-        if(hContext(c))await hCycle(c,raw,false);
+        // History has its own timer; never depend on successful favorites reads.
       }catch(e){last=errorCode(e);eligible=null;eligibleContext=null;eligibleAt=0;}
       finally{
         running=false;startedAt=0;lastAt=Date.now();
@@ -4226,12 +4299,14 @@ function createHistoryObservation(){
       }
     }
     function foreground(){
-      if(running||STOPPED||Date.now()-lastAt<INTERVAL)return;
+      if(STOPPED)return;
+      hForeground();
+      if(running||historyBusy||historyJob||Date.now()-lastAt<INTERVAL)return;
       var d;try{d=read();}catch(ignore){return;}
       if(d&&d.enabled)scan(false);
     }
-    function start(){schedule();}
-    function stop(){clearTimer();showWhenDone=false;}
+    function start(){historyStopped=false;schedule();}
+    function stop(){historyStopped=true;hCancel();clearTimer();showWhenDone=false;}
     return {toggle:toggle,toggleDelivery:toggleDelivery,scan:function(){scan(true);},report:report,historyReport:hReport,foreground:foreground,start:start,stop:stop};
   })();
 
@@ -4381,7 +4456,7 @@ function createHistoryObservation(){
         win.document.addEventListener('visibilitychange',onVisibility);
     });
   }
-  function onOnline(){retryAfter=0;realtimeStart();sync(false);}
+  function onOnline(){retryAfter=0;universalFavorites.foreground();realtimeStart();sync(false);}
   function onOffline(){realtimeStop();rtState='offline';}
   function onVisibility(){
     if (win.document && win.document.visibilityState==='hidden') {

@@ -4,14 +4,14 @@ const src=fs.readFileSync(require.resolve('../lampa-sync-pro.js'),'utf8');
 const body=src.slice(src.indexOf('  var universalFavorites=(function(){'),src.indexOf('  function registerSettings() {'));
 function fixture(opts={}){
  const db=new Map(),reports=[],notes=[],timers=new Map(),calls=[],cloudCalls=[],posts=[];let queueState=null,revision=42,rows=[],hPilot=false,hAuto=false,hBound=false,hRows=[],hQueue=new Map(),hSkipped=0,hQuarantine=[],hSeen=new Set(),hEligible=[],hScan=0,hSafe=false;
- let seq=0, items=[{sourceId:'123',title:'Film',year:'2025',kind:'movie'}],fault=false,cubFault=false,scope='source-a',observation=false,hangSource=false,hangCub=false,releaseSource=null,releaseCub=null;
+ let seq=0,historyFault=false,hangHistory=false,releaseHistory=null, items=[{sourceId:'123',title:'Film',year:'2025',kind:'movie'}],fault=false,cubFault=false,scope='source-a',observation=false,hangSource=false,hangCub=false,releaseSource=null,releaseCub=null;
  const state={auth:{},userId:'11111111-1111-1111-1111-111111111111',deviceId:'22222222-2222-2222-2222-222222222222'};
  const permit={sync:true,user:{id:5},profile:{id:1},token:'secret-test-token'};
  const adapter={version:1,context:()=>({scope}),scan:async()=>{calls.push('source');if(fault)throw Error('source_read_failed');if(hangSource)await new Promise(r=>{releaseSource=r;});return {scope,complete:true,authenticated:true,items,...(observation?{evidence:{mode:'observation',unknownCounts:0,pathOnly:0,passes:2}}:{})};}};
  if(opts.delivery)adapter.evidence=async id=>({sourceId:id,imdbId:opts.manual||opts.metadata?null:'tt1234567',originalTitle:opts.manual?'': 'Example',identityVerified:true,imdbConflict:false,directors:[],runtime:null});
  const historyCards=[{source:'tmdb',id:901,title:'History One',original_title:'Original One',release_date:'2026-01-01',external_ids:{imdb_id:'tt7654321'}},{source:'tmdb',id:902,title:'History Two',original_title:'Original Two',release_date:'2026-02-01',external_ids:{imdb_id:'tt7654322'}}];
- if(opts.history){adapter.history=async()=>({scope,authenticated:true,mode:'continue_observation',fullHistory:false,items:hRows,diagnostics:opts.delta?{rawRows:hRows.length+hQuarantine.length,acceptedRows:hRows.length,skippedRows:hQuarantine.length,reasons:hQuarantine.reduce((a,x)=>(a[x.reason]=(a[x.reason]||0)+1,a),{})}:{rawRows:hRows.length+hSkipped,acceptedRows:hRows.length,skippedRows:hSkipped,reasons:hSkipped?{missing_link:hSkipped}:{}},...(opts.delta?{snapshotProof:2,quarantine:hQuarantine}:{})});adapter.historyEvidence=async id=>({sourceId:id,imdbId:id==='125'?'tt7654321':'tt7654322',originalTitle:id==='125'?'Original One':'Original Two',identityVerified:true,imdbConflict:false,directors:[],runtime:null});}
- const win={LampaHDRezkaUniversal:adapter,localStorage:{getItem:k=>db.has(k)?db.get(k):null,setItem:(k,v)=>db.set(k,v)}};
+ if(opts.history){adapter.history=async()=>{calls.push('history');if(historyFault)throw Error('history_read_failed');if(hangHistory)await new Promise(r=>{releaseHistory=r;});return {scope,authenticated:true,mode:'continue_observation',fullHistory:false,items:hRows,diagnostics:opts.delta?{rawRows:hRows.length+hQuarantine.length,acceptedRows:hRows.length,skippedRows:hQuarantine.length,reasons:hQuarantine.reduce((a,x)=>(a[x.reason]=(a[x.reason]||0)+1,a),{})}:{rawRows:hRows.length+hSkipped,acceptedRows:hRows.length,skippedRows:hSkipped,reasons:hSkipped?{missing_link:hSkipped}:{}},...(opts.delta?{snapshotProof:2,quarantine:hQuarantine}:{})};};adapter.historyEvidence=async id=>({sourceId:id,imdbId:id==='125'?'tt7654321':'tt7654322',originalTitle:id==='125'?'Original One':'Original Two',identityVerified:true,imdbConflict:false,directors:[],runtime:null});}
+ const win={document:{visibilityState:'visible'},LampaHDRezkaUniversal:adapter,localStorage:{getItem:k=>db.has(k)?db.get(k):null,setItem:(k,v)=>db.set(k,v)}};
  const L={Account:{Permit:permit,Api:{load:async(p,opts,post)=>{calls.push(p);assert.equal(post,undefined);if(hangCub)await new Promise(r=>{releaseCub=r;});return cubFault?{}:{version:'42',bookmarks:[]};}}},Select:{show:r=>reports.push(r)}};
  const card={source:'tmdb',id:900,title:'New',original_title:'Example',release_date:'2026-01-01',external_ids:{imdb_id:'tt1234567'}};
  if(opts.delivery){
@@ -69,7 +69,7 @@ function fixture(opts={}){
  const tick=()=>new Promise(resolve=>setImmediate(resolve));
  async function enable(){pilot.toggle();reports.at(-1).onSelect({enable:true});await tick();}
  async function scan(){pilot.scan();await tick();}
- return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,cloudCalls,posts,hQueue,setHistory:x=>hRows=x,setHistorySkipped:x=>hSkipped=x,setHistoryQuarantine:x=>hQuarantine=x,readHistory:()=>JSON.parse(db.get('lsp_universal_history_observation_v1')||'null'),getQueue:()=>queueState,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x,hangSource:x=>hangSource=x,hangCub:x=>hangCub=x,releaseSource:()=>releaseSource&&releaseSource(),releaseCub:()=>releaseCub&&releaseCub(),tick,fire:ms=>{const e=[...timers].find(([id,v])=>v.n===ms);assert.ok(e,'timer exists '+ms);timers.delete(e[0]);e[1].f();}};
+ return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,cloudCalls,posts,hQueue,setHistoryFault:x=>historyFault=x,hangHistory:x=>hangHistory=x,releaseHistory:()=>releaseHistory&&releaseHistory(),setVisibility:x=>win.document.visibilityState=x,fireId:id=>{const e=timers.get(id);assert.ok(e,'timer exists '+id);timers.delete(id);e.f();},setHistory:x=>hRows=x,setHistorySkipped:x=>hSkipped=x,setHistoryQuarantine:x=>hQuarantine=x,readHistory:()=>JSON.parse(db.get('lsp_universal_history_observation_v1')||'null'),getQueue:()=>queueState,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x,hangSource:x=>hangSource=x,hangCub:x=>hangCub=x,releaseSource:()=>releaseSource&&releaseSource(),releaseCub:()=>releaseCub&&releaseCub(),tick,fire:ms=>{const e=[...timers].find(([id,v])=>v.n===ms);assert.ok(e,'timer exists '+ms);timers.delete(e[0]);e[1].f();}};
 }
 test('existing Sync Pro registers pilot, off by default and no startup traffic',()=>{const f=fixture();f.pilot.start();assert.equal(f.calls.length,0);assert.equal(f.timers.size,0);assert.match(src,/universalFavorites\.start\(\)/);});
 test('baseline emits zero pending additions',async()=>{const f=fixture();await f.enable();assert.deepEqual(f.read().members,['123']);assert.deepEqual(f.read().pending,[]);assert.deepEqual(f.calls,['source','bookmarks/dump']);assert.ok(!JSON.stringify(f.read()).includes('secret-test-token'));});
@@ -147,4 +147,47 @@ test('unknown quarantined row still blocks automatic delta, manual confirmation 
  f.setHistory([hrow(123),hrow(125)]);await historyMenu(f,'scan');f.pilot.historyReport();let r=f.reports.at(-1);r.onSelect(r.items.find(x=>x.reviewId==='125'));await f.tick();r=f.reports.at(-1);r.onSelect(r.items.find(x=>x.index===0));await historyApprove(f);
  await historyMenu(f,'auto');await historyApprove(f);
  f.setHistoryQuarantine([{rowId:'videosave_999',sourceId:null,reason:'missing_link'}]);f.setHistory([hrow(123),hrow(125),hrow(126)]);await historyMenu(f,'scan');assert.equal(f.posts.length,1);assert.equal(f.readHistory().pending.length,1);
+});
+
+test('history timer remains independent after failed favorites scan and automatically delivers a new delta',async()=>{
+ const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
+ f.setHistory([hrow(123),hrow(125)]);await historyMenu(f,'scan');f.pilot.historyReport();let r=f.reports.at(-1);r.onSelect(r.items.find(x=>x.reviewId==='125'));await f.tick();r=f.reports.at(-1);r.onSelect(r.items.find(x=>x.index===0));await historyApprove(f);await historyMenu(f,'auto');await historyApprove(f);
+ const periodic=[...f.timers].filter(([id,v])=>v.n===600000);assert.equal(periodic.length,2);
+ const h=periodic.at(-1)[0],old=f.readHistory().revision;
+ f.setFault(true);f.fireId(periodic[0][0]);await f.tick();assert.equal(f.readHistory().revision,old);assert.ok(f.timers.has(h),'favorites failure must not reset history deadline');
+ f.setHistory([hrow(123),hrow(125),hrow(126)]);f.fireId(h);await f.tick();
+ assert.equal(f.readHistory().revision,old+1);assert.equal(f.posts.length,2);assert.equal(f.posts[1].type,'history');assert.equal(f.hQueue.get('tmdb:movie:902').state,'confirmed');assert.equal([...f.timers.values()].filter(x=>x.n===600000).length,2);
+});
+test('history waits briefly for in-flight favorites then runs without overlap',async()=>{
+ const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
+ const [fav,hist]=[...f.timers].filter(([id,v])=>v.n===600000).map(([id])=>id);
+ const old=f.readHistory().revision,n=f.calls.filter(x=>x==='history').length;
+ f.hangSource(true);f.fireId(fav);await f.tick();f.fireId(hist);await f.tick();
+ assert.equal(f.calls.filter(x=>x==='history').length,n);assert.equal(f.readHistory().revision,old);
+ assert.ok([...f.timers.values()].some(x=>x.n===15000));
+ f.hangSource(false);f.releaseSource();await f.tick();f.fire(15000);await f.tick();
+ assert.equal(f.readHistory().revision,old+1);
+});
+test('favorites waits when independent history is running and retries',async()=>{
+ const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
+ const [fav,hist]=[...f.timers].filter(([id,v])=>v.n===600000).map(([id])=>id);
+ const n=f.calls.filter(x=>x==='source').length;
+ f.hangHistory(true);f.fireId(hist);await f.tick();f.fireId(fav);await f.tick();
+ assert.equal(f.calls.filter(x=>x==='source').length,n);
+ f.hangHistory(false);f.releaseHistory();await f.tick();f.fire(15000);await f.tick();assert.equal(f.calls.filter(x=>x==='source').length,n+1);
+});
+test('hidden history resumes on foreground and stop removes both timers',async()=>{
+ const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
+ const h=[...f.timers].filter(([id,v])=>v.n===600000).at(-1)[0],old=f.readHistory().revision;
+ f.setVisibility('hidden');f.fireId(h);await f.tick();assert.equal(f.readHistory().revision,old);assert.ok([...f.timers.values()].some(x=>x.n===60000));
+ f.setVisibility('visible');f.pilot.foreground();await f.tick();assert.equal(f.readHistory().revision,old+1);
+ f.pilot.historyReport();assert.ok(f.reports.at(-1).items.some(x=>x.title.startsWith('Следующая проверка: ')&&!x.title.endsWith('нет')));
+ f.pilot.stop();assert.equal(f.timers.size,0);
+});
+test('history failure reschedules independently and persisted journal survives startup',async()=>{
+ const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
+ const old=f.readHistory().revision;f.setHistoryFault(true);
+ f.fireId([...f.timers].filter(([id,v])=>v.n===600000).at(-1)[0]);await f.tick();assert.equal(f.readHistory().revision,old);
+ f.pilot.historyReport();assert.ok(f.reports.at(-1).items.some(x=>x.title.includes('history_read_failed')));
+ f.pilot.stop();f.setHistoryFault(false);f.pilot.start();f.fire(1000);await f.tick();assert.equal(f.readHistory().revision,old+1);assert.equal(f.posts.length,0);
 });
