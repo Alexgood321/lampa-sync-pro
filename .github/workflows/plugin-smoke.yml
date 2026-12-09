@@ -1,7 +1,7 @@
 name: Lampa Sync Pro · plugin smoke
 on:
   push:
-    branches: [main, feature/universal-observation-report-20261208, feature/universal-scan-feedback-20261208, feature/universal-cloud-delivery-20261208, feature/universal-auto-mapping-20261208, feature/universal-history-20261208, feature/universal-history-row-accounting-20261208, feature/universal-history-delta-20261209, feature/universal-history-stable-quarantine-20261209, feature/universal-metadata-locale-20261209, feature/universal-history-independent-timer-20261209, feature/universal-reliability-v020-20261209]
+    branches: [main, feature/universal-observation-report-20261208, feature/universal-scan-feedback-20261208, feature/universal-cloud-delivery-20261208, feature/universal-auto-mapping-20261208, feature/universal-history-20261208, feature/universal-history-row-accounting-20261208, feature/universal-history-delta-20261209, feature/universal-history-stable-quarantine-20261209, feature/universal-metadata-locale-20261209, feature/universal-history-independent-timer-20261209, feature/universal-reliability-v020-20261209, feature/one-shot-history-backfill-20261209]
     paths:
       - 'lampa-sync-pro.js'
       - 'tests/*.js'
@@ -210,3 +210,8 @@ jobs:
         run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/universal_reliability_v1.sql
       - name: Universal reliability regression
         run: psql -v ON_ERROR_STOP=1 -f tests/universal_reliability_v1.sql
+
+      - name: Universal one-shot import schema
+        run: psql -v ON_ERROR_STOP=1 -f supabase/deploy/universal_history_import_v1.sql
+      - name: Universal one-shot import regression
+        run: psql -v ON_ERROR_STOP=1 -f tests/universal_history_import_v1.sql
