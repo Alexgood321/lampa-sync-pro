@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.36-pilot | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.37-pilot | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.36';
+  var VERSION = '0.1.37';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -4045,7 +4045,7 @@ function createHistoryObservation(){
       var rows=[{title:d&&d.enabled?'Выключить наблюдение истории':'Включить наблюдение истории',action:'toggle'},
         {title:'Проверить историю сейчас',action:'scan'},
         {title:'Автоматическая обычная история: '+(historyServer&&historyServer.auto?'включена':'выключена'),action:'auto'},
-        {title:'Статус: '+historyStatus},
+        {title:'Статус: '+(historyStatus==='off'&&d&&d.enabled?'сверка после запуска ещё не завершена':historyStatus)},
         {title:'Базовая сверка: '+(d&&d.revision?'создана, без импорта':'не выполнена')},
         {title:'Записей «Досмотреть»: '+(d?d.rows.length:0)+' (не полный журнал)'},
         {title:'Записей с сезоном и серией: '+(d?d.rows.filter(function(x){return x.season!==null;}).length:0)},
@@ -4054,13 +4054,13 @@ function createHistoryObservation(){
         {title:'Таймкод с сайта: не подтверждён; Supabase-прогресс не изменяется'},
         {title:'Новых карточек для истории: '+(d?d.pending.length:0)},
         {title:'Подробная история CUB: '+(historyDetailed?String(historyDetailed.total===null?historyDetailed.rows:historyDetailed.total)+'; только чтение':'не проверена')},
-        {title:'Тест обычной истории: '+(historyServer&&historyServer.pilot?'подтверждён':'не подтверждён')}];
+        {title:'Тест обычной истории: '+(historyServer?(historyServer.pilot?'подтверждён':'не подтверждён'):'ещё не проверен после запуска')}];
       if(historyDiagnostics){rows.push({title:'HTML-строк: '+historyDiagnostics.rawRows+' · распознано: '+historyDiagnostics.acceptedRows+' · пропущено: '+historyDiagnostics.skippedRows});
         var labels={missing_link:'Без ссылки',invalid_url:'Некорректная ссылка',missing_title:'Без названия'};
         Object.keys(labels).forEach(function(k){if(historyDiagnostics.reasons[k])rows.push({title:labels[k]+': '+historyDiagnostics.reasons[k]});});
-        if(historyDiagnostics.skippedRows)rows.push({title:historyProof&&historyProof.safe?'Проблемные строки изолированы по HD ID; остальные записи разрешены.':'Неполное наблюдение: автоматическая доставка приостановлена; отдельная ручная проверка доступна.'});
+        if(historyDiagnostics.skippedRows)rows.push({title:historyProof&&historyProof.safe?(historyProof.isolated?'Одна стабильная строка без HD ID изолирована; остальные записи разрешены.':'Проблемные строки изолированы по HD ID; остальные записи разрешены.'):'Неполное наблюдение: автоматическая доставка приостановлена; отдельная ручная проверка доступна.'});
       }
-      if(historyProof){rows.push({title:'Облачная сверка: '+historyProof.scan_no+' · '+(historyProof.safe?'идентификаторы учтены':'не все ID подтверждены')});rows.push({title:'Кандидатов по изменению списка: '+historyProof.eligible.length});rows.push({title:'Сезоны/серии сохранены отдельно; точное время просмотра не подменяется.'});}
+      if(historyProof){rows.push({title:'Облачная сверка: '+historyProof.scan_no+' · '+(historyProof.safe?(historyProof.isolated?'стабильная изоляция':'идентификаторы учтены'):'требуется стабильная сверка')});rows.push({title:'Кандидатов по изменению списка: '+historyProof.eligible.length});rows.push({title:'Сезоны/серии сохранены отдельно; точное время просмотра не подменяется.'});}
       if(historyServer&&historyServer.counts)['pending','leased','attempted','uncertain','confirmed','suppressed'].forEach(function(k){var n=historyServer.counts[k];if(Number.isSafeInteger(n))rows.push({title:'Очередь истории '+k+': '+n});});
       if(d){
         d.pending.slice(0,20).forEach(function(x){rows.push({title:'Добавить: '+x.title+(x.season!==null?' · S'+x.season+' E'+x.episode:'')+' · '+(x.dateLabel||'дата не подтверждена'),reviewId:x.sourceId});});
