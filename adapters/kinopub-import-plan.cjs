@@ -62,6 +62,16 @@ function createKinoImportPlan(){
      (year&&String(full[k==='tv'?'first_air_date':'release_date']||'').slice(0,4)!==year))return null;
    return {media:'tmdb:'+k+':'+full.id,external_id:ext,kind:k,card:Object.assign({},full,{source:'tmdb'})};
  }
- return Object.freeze({plan:plan,prepare:prepare,kind:kind,detailKind:detailKind,imdb:imdb,proof:proof});
+ function metadataInput(item,detail){
+   var k=detailKind(item,detail),year=String(detail&&detail.year||'');
+   if(!k||imdb(detail.imdb)||!/^(18|19|20)\d{2}$/.test(year)||typeof detail.title!=='string')return null;
+   if(detail.imdb!=null&&String(detail.imdb).trim()!==''&&String(detail.imdb)!=='0')return null;
+   var names=detail.title.split(/\s+\/\s+/).map(function(x){return x.trim();});
+   var norm=function(x){return x.normalize('NFKC').toLowerCase().replace(/ё/g,'е').replace(/[^\p{L}\p{N}]/gu,'');};
+   if(names.length!==2||names.some(function(x){return x.length>200||norm(x).length<3;})||norm(names[0])===norm(names[1]))return null;
+   return {item:{sourceId:item.source_id,kind:k,year:year,title:names[0]},
+     detail:{sourceId:item.source_id,identityVerified:true,imdbConflict:false,imdbId:null,originalTitle:names[1],directors:[],runtime:null}};
+ }
+ return Object.freeze({plan:plan,prepare:prepare,kind:kind,detailKind:detailKind,imdb:imdb,proof:proof,metadataInput:metadataInput});
 }
 module.exports=createKinoImportPlan();

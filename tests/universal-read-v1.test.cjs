@@ -118,3 +118,20 @@ test('legacy diagnostic differentiates absent date, wrong date and wrong origina
  assert.equal(check({id:100,original_title:"Film",release_date:"2021-01-01"},"book",{legacyBook:true}).state,"present");
  assert.equal(check({id:100,source:"foreign",original_title:"Film",release_date:"2021-01-01"}).state,"conflict");
 });
+
+test('native Lampa mirrored series aliases are normalized without changing source object',()=>{
+ const tv={id:100,source:"tmdb",name:"Сериал",original_name:"Series",first_air_date:"2021-01-01"};
+ const native={...tv,title:tv.name,original_title:tv.original_name,release_date:tv.first_air_date};
+ const raw=(data,group="history")=>({version:10,bookmarks:[{type:group,card_id:100,data}]});
+ const shape=core.normalizeCardShape(native);
+ assert.equal(shape.kind,"tv");assert.equal(shape.mirrored,true);assert.equal(shape.card.original_title,undefined);assert.equal(native.original_title,"Series");
+ assert.equal(core.targetReadback(raw(native),"tmdb:tv:100","history",tv).state,"present");
+ assert.equal(core.targetReadback(raw(native,"book"),"tmdb:tv:100","book",tv,{legacyBook:true}).state,"present");
+ assert.equal(core.targetReadback(raw(native),"tmdb:movie:100","history").state,"conflict");
+ assert.equal(core.targetReadback(raw({...native,original_title:"Other"}),"tmdb:tv:100","history",tv).state,"conflict");
+ assert.equal(core.targetReadback(raw({...native,release_date:"2022-01-01"}),"tmdb:tv:100","history",tv).state,"conflict");
+ assert.equal(core.targetReadback(raw({...native,media_type:"movie"}),"tmdb:tv:100","history",tv).state,"conflict");
+ assert.equal(core.targetReadback(raw({...native,source:"kp"}),"tmdb:tv:100","history",tv).state,"conflict");
+ assert.equal(core.targetReadback(raw(native),"tmdb:tv:100","history",{...tv,original_name:"Other"}).state,"conflict");
+ assert.equal(core.targetReadback({version:10,bookmarks:[...raw(native).bookmarks,...raw(native).bookmarks]},"tmdb:tv:100","history",tv).state,"conflict");
+});

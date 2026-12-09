@@ -17,7 +17,7 @@ function createMetadataResolver(){
   function enrichHistoryItem(item,detail){
     if(!item||!detail||detail.identityVerified!==true||detail.sourceId!==item.sourceId)return null;
     const k=["movie","tv"].includes(detail.kind)?detail.kind:"";
-    const y=/^(19|20)\d{2}$/.test(detail.year||"")?detail.year:"";
+    const y=/^(18|19|20)\d{2}$/.test(detail.year||"")?detail.year:"";
     if(k&&item.kind&&k!==item.kind||y&&item.year&&y!==item.year)return null;
     return {...item,kind:item.kind||k,year:item.year||y};
   }
@@ -27,7 +27,7 @@ function createMetadataResolver(){
     if(!item||!detail||detail.identityVerified!==true||detail.sourceId!==item.sourceId)return fail("source_identity_missing");
     if(detail.imdbConflict!==false)return fail("imdb_conflict");
     if(detail.imdbId!==null)return fail("external_id_not_verified");
-    if(!["movie","tv"].includes(item.kind)||!/^(19|20)\d{2}$/.test(item.year))return fail("source_type_year_missing");
+    if(!["movie","tv"].includes(item.kind)||!/^(18|19|20)\d{2}$/.test(item.year))return fail("source_type_year_missing");
     const original=norm(detail.originalTitle);
     const aliases=String(item.title||"").split(/\s*\/\s*/).map(s=>s.trim()).filter(Boolean);
     const localized=aliases.map(norm).filter(x=>x&&x!==original);
