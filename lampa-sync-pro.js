@@ -1,4 +1,4 @@
-/* Lampa Sync Pro 0.1.35-pilot | https://github.com/Alexgood321/lampa-sync-pro
+/* Lampa Sync Pro 0.1.36-pilot | https://github.com/Alexgood321/lampa-sync-pro
  * Supabase Auth + transactional RPC. Torrent-only capture and guarded resume.
  * Does not modify CUB, Trakt, HDRezka/Netlify or native history during bootstrap.
  */
@@ -12,7 +12,7 @@
 
   var Lampa = win.Lampa;
   var L = Lampa;
-  var VERSION = '0.1.35';
+  var VERSION = '0.1.36';
   var CHANNEL = 'pilot';
   // Available, but never active by default. Account/device opt-in required.
   var HDREZKA_PILOT_WRITE_ENABLED = true;
@@ -3775,6 +3775,7 @@ function createHistoryObservation(){
        !number(d.revision,0,Number.MAX_SAFE_INTEGER)||!number(d.scannedAt,0,Number.MAX_SAFE_INTEGER)||
        !Array.isArray(d.seen)||d.seen.length>20000||!Array.isArray(d.rows)||d.rows.length>3000||
        !Array.isArray(d.pending)||d.pending.length>20000||!Array.isArray(d.changes)||d.changes.length>3000)throw Error("history_journal_invalid");
+    if(d.quarantinedRows!==undefined&&(!Array.isArray(d.quarantinedRows)||d.quarantinedRows.length>20000||new Set(d.quarantinedRows).size!==d.quarantinedRows.length||d.quarantinedRows.some(x=>typeof x!=='string'||!/^videosave[a-zA-Z0-9_-]{1,80}$/.test(x))))throw Error('history_journal_invalid');
     const seen=new Set(),pending=new Set(),rows=new Set();
     d.seen.forEach(v=>{if(!id(v)||seen.has(v))throw Error("history_journal_invalid");seen.add(v);});
     d.rows.forEach(v=>{const r=row(v);if(rows.has(r.rowId)||!seen.has(r.sourceId))throw Error("history_journal_invalid");rows.add(r.rowId);});
@@ -3782,17 +3783,39 @@ function createHistoryObservation(){
     d.changes.forEach(row);
     return d;
   }
+  function snapshotPayload(snap){
+    if(!snap||snap.snapshotProof!==2||!Array.isArray(snap.items)||!Array.isArray(snap.quarantine)||!snap.diagnostics||
+       snap.diagnostics.acceptedRows!==snap.items.length||snap.diagnostics.skippedRows!==snap.quarantine.length||
+       snap.diagnostics.rawRows!==snap.items.length+snap.quarantine.length||!number(snap.diagnostics.rawRows,1,3000))throw Error("history_proof_invalid");
+    const keys=new Set(),rows=snap.items.map(v=>{
+      const r=row(v);if(keys.has(r.rowId))throw Error("history_proof_invalid");keys.add(r.rowId);
+      return {row_id:r.rowId,source_id:r.sourceId,quarantined:false,kind:r.kind,season:r.season,episode:r.episode,watched_marker:r.watchedMarker,date_label:r.dateLabel,source_date_ms:r.sourceDateMs};
+    });
+    const reasons={};
+    for(const q of snap.quarantine){
+      if(!q||typeof q.rowId!=="string"||!/^videosave[a-zA-Z0-9_-]{1,80}$/.test(q.rowId)||keys.has(q.rowId)||
+         !["missing_title","missing_link","invalid_url"].includes(q.reason)||(q.sourceId!==null&&(!id(q.sourceId)||q.reason!=="missing_title")))throw Error("history_proof_invalid");
+      keys.add(q.rowId);reasons[q.reason]=(reasons[q.reason]||0)+1;
+      rows.push({row_id:q.rowId,source_id:q.sourceId,quarantined:true,reason:q.reason});
+    }
+    for(const k of ["missing_title","missing_link","invalid_url"])if((reasons[k]||0)!==((snap.diagnostics.reasons||{})[k]||0))throw Error("history_proof_invalid");
+    return {proof:2,raw_rows:rows.length,rows};
+  }
   function advance(d,snap,now){
     validate(d);
     if(!snap||snap.mode!=="continue_observation"||snap.fullHistory!==false||snap.authenticated!==true||
        !Array.isArray(snap.items)||snap.items.length<1||snap.items.length>3000||!number(now,1,Number.MAX_SAFE_INTEGER)||now<d.scannedAt)throw Error("history_snapshot_rejected");
     const current=snap.items.map(row),rowIds=new Set(),seen=new Set(d.seen),prior=new Map(d.rows.map(x=>[x.rowId,x])),pending=new Map(d.pending.map(x=>[x.sourceId,x])),changes=[],newItems=new Map();
+    const q=snap.snapshotProof===2?snapshotPayload(snap).rows.filter(r=>r.quarantined):[];
+    const priorQ=new Set(Array.isArray(d.quarantinedRows)?d.quarantinedRows:[]);
+    for(const r of q){if(r.source_id)seen.add(r.source_id);priorQ.add(r.row_id);}
+    if(priorQ.size>20000)throw Error("history_journal_limit");
     for(const r of current){
       if(rowIds.has(r.rowId))throw Error("history_duplicate_row");rowIds.add(r.rowId);
       const old=prior.get(r.rowId);
       if(old&&old.sourceId!==r.sourceId)throw Error("history_row_conflict");
       if(d.revision>0&&(!old||old.season!==r.season||old.episode!==r.episode||old.watchedMarker!==r.watchedMarker||old.sourceDateMs!==r.sourceDateMs))changes.push(r);
-      if(d.revision>0&&!seen.has(r.sourceId)){
+      if(d.revision>0&&!seen.has(r.sourceId)&&!priorQ.has(r.rowId)){
         const v=newItems.get(r.sourceId);
         if(!v||(r.sourceDateMs||0)>(v.sourceDateMs||0))newItems.set(r.sourceId,r);
       }
@@ -3802,13 +3825,13 @@ function createHistoryObservation(){
     for(const r of current)seen.add(r.sourceId);
     for(const [sid,r] of newItems)pending.set(sid,{...r,previousScanMs:d.scannedAt});
     if(seen.size>20000||pending.size>20000)throw Error("history_journal_limit");
-    return validate({...d,revision:d.revision+1,scannedAt:now,seen:[...seen].sort(),rows:current,pending:[...pending.values()],changes});
+    return validate({...d,revision:d.revision+1,scannedAt:now,seen:[...seen].sort(),rows:current,pending:[...pending.values()],changes,quarantinedRows:[...priorQ].sort()});
   }
   function canAuto(r,now){return !!r&&number(r.sourceDateMs,1,Number.MAX_SAFE_INTEGER)&&number(r.previousScanMs,1,Number.MAX_SAFE_INTEGER)&&r.sourceDateMs>r.previousScanMs&&r.sourceDateMs<=now+120000&&r.sourceDateMs>=now-2592000000;}
-  return Object.freeze({advance,validate,canAuto});
+  return Object.freeze({advance,validate,canAuto,snapshotPayload});
 }
     /* UNIVERSAL_HISTORY_END */
-    var historyCore=createHistoryObservation(),HKEY='lsp_universal_history_observation_v1',historyBusy=false,historyJob=null,historyStatus='off',historyServer=null,historyEligible=null,historyCtx=null,historyAt=0,historyDetailed=null,historyDiagnostics=null;
+    var historyCore=createHistoryObservation(),HKEY='lsp_universal_history_observation_v1',historyBusy=false,historyJob=null,historyStatus='off',historyServer=null,historyEligible=null,historyCtx=null,historyAt=0,historyDetailed=null,historyDiagnostics=null,historyProof=null;
     function hRead(){var raw=win.localStorage.getItem(HKEY);return raw===null?null:historyCore.validate(JSON.parse(raw));}
     function hSave(d){historyCore.validate(d);var raw=JSON.stringify(d);if(raw.length>4000000)throw Error('history_journal_limit');win.localStorage.setItem(HKEY,raw);if(win.localStorage.getItem(HKEY)!==raw)throw Error('history_journal_write');}
     function hContext(c){
@@ -3894,7 +3917,7 @@ function createHistoryObservation(){
     }
     async function hCycle(c,raw,show){
       if(historyBusy||historyJob||!hContext(c)||!c.adapter.history||!c.adapter.historyEvidence)return;
-      historyBusy=true;historyStatus='scanning';historyEligible=null;historyCtx=null;historyDetailed=null;historyDiagnostics=null;
+      historyBusy=true;historyStatus='scanning';historyEligible=null;historyCtx=null;historyDetailed=null;historyDiagnostics=null;historyProof=null;
       if(show)note('Universal Sync: читаем историю HDRezka');
       try{
         var d=hRead(),job=Promise.resolve().then(function(){return c.adapter.history();});
@@ -3913,17 +3936,36 @@ function createHistoryObservation(){
         var server=await hServer(c);
         var current=hRead();if(!hContext(c)||!current||current.revision!==d.revision)throw Error('history_journal_changed');
         var next=historyCore.advance(d,snap,Date.now());
+        // Cloud observations use a separate ledger; no synthetic watch_state.
+        // Old adapters can still use the old exact-timestamp path, but only
+        // new double-read proof enables delta delivery and quarantine tolerance.
+        if(snap.snapshotProof===2){
+          var proof=await hCloud(c,'snapshot',historyCore.snapshotPayload(snap));
+          if(!hContext(c)||!proof||proof.status!=='snapshot_saved'||typeof proof.safe!=='boolean'||!Array.isArray(proof.eligible)||
+             proof.eligible.length>100||proof.eligible.some(function(id){return typeof id!=='string'||!(/^[1-9]\d{0,11}$/).test(id);}))throw Error('history_snapshot_cloud_failed');
+          historyProof=proof;
+          // If local journal was lost or previously saw the card, the cloud
+          // can recover an unconsumed eligible observation without replay.
+          var existing=Object.create(null);next.pending.forEach(function(r){existing[r.sourceId]=true;});
+          if(proof.safe)proof.eligible.forEach(function(id){
+            if(existing[id])return;
+            var r=next.rows.find(function(x){return x.sourceId===id;});
+            if(r&&d.scannedAt>0){next.pending.push(Object.assign({},r,{previousScanMs:d.scannedAt}));existing[id]=true;}
+          });
+        }
         hSave(next);historyStatus=historyDiagnostics&&historyDiagnostics.skippedRows?'history_observation_partial':d.revision?'history_observation_ok':'history_baseline_ok';
         historyEligible=Object.create(null);next.rows.forEach(function(r){historyEligible[r.sourceId]=true;});historyCtx=c;historyAt=Date.now();
         await hDetailed(c);
-        if(server.auto===true&&server.pilot===true&&historyDiagnostics&&historyDiagnostics.skippedRows===0){
-          var candidates=next.pending.filter(function(x){return hValid(c,x.sourceId)&&historyCore.canAuto(x,Date.now())&&next.rows.some(function(r){return r.rowId===x.rowId&&r.sourceDateMs===x.sourceDateMs;});}).slice(0,2);
+        var safe=historyProof?historyProof.safe:!!(historyDiagnostics&&historyDiagnostics.skippedRows===0);
+        if(server.auto===true&&server.pilot===true&&safe){
+          var candidates=next.pending.filter(function(x){return hValid(c,x.sourceId)&&(historyProof?historyProof.eligible.indexOf(x.sourceId)>=0:historyCore.canAuto(x,Date.now()))&&next.rows.some(function(r){return r.sourceId===x.sourceId;});}).slice(0,2);
+          if(historyProof)candidates=candidates.map(function(x){var r=next.rows.find(function(y){return y.sourceId===x.sourceId&&y.rowId===x.rowId;})||next.rows.find(function(y){return y.sourceId===x.sourceId;});return Object.assign({},r,{previousScanMs:x.previousScanMs});});
           for(var i=0;i<candidates.length;i++){
-            try{var match=await hMatch(c,candidates[i],false);if(match.match)await hEnqueue(c,candidates[i],match,'auto');else historyStatus='history_review_required';}
+            try{var match=await hMatch(c,candidates[i],false);if(match.match)await hEnqueue(c,candidates[i],match,historyProof?'auto_delta':'auto');else historyStatus='history_review_required';}
             catch(e){historyStatus=errorCode(e);}
           }
         }
-        if(historyDiagnostics&&historyDiagnostics.skippedRows===0)await hDrain(c);
+        if(safe)await hDrain(c);
       }catch(e){historyStatus=errorCode(e);historyEligible=null;historyCtx=null;}
       finally{historyBusy=false;if(show&&!STOPPED)hReport();}
     }
@@ -3964,7 +4006,7 @@ function createHistoryObservation(){
     }
     async function hToggle(){
       if(running||deliveryBusy||historyBusy||sourceJob||historyJob)return note('Universal Sync: сверка уже выполняется');
-      var c=context(),d;if(!c||!deliveryContext(c)||!c.adapter.history||!c.adapter.historyEvidence)return note('Universal Sync: нужны HDRezka 1.7.23 и включённая доставка избранного');
+      var c=context(),d;if(!c||!deliveryContext(c)||!c.adapter.history||!c.adapter.historyEvidence)return note('Universal Sync: нужны HDRezka 1.7.24 и включённая доставка избранного');
       try{
         d=hRead();if(d&&JSON.stringify(d.binding)!==JSON.stringify(binding(c)))throw Error('history_scope_changed');
         if(d&&d.enabled){
@@ -3988,7 +4030,7 @@ function createHistoryObservation(){
       if(running||deliveryBusy||historyBusy)return note('Universal Sync: сверка уже выполняется');
       var c=context();if(!c||!hContext(c)||!historyServer||!historyServer.pilot)return note('Universal Sync: сначала подтверди доставку одной новой карточки истории');
       var on=historyServer.auto===true;
-      L.Select.show({title:on?'Выключить автоматическую историю?':'Включить автоматическую обычную историю CUB?',items:[{title:'Отмена'},{title:on?'Выключить':'Включить только новые записи с подтверждённой датой и соответствием',approve:true}],onSelect:async function(a){
+      L.Select.show({title:on?'Выключить автоматическую историю?':'Включить автоматическую обычную историю CUB?',items:[{title:'Отмена'},{title:on?'Выключить':'Включить только новые записи с подтверждённым появлением и соответствием',approve:true}],onSelect:async function(a){
         if(!a||!a.approve||running||deliveryBusy||historyBusy||!hContext(c))return;
         historyBusy=true;
         try{var r=await hCloud(c,on?'disable_auto':'enable_auto');if(r.status!==(on?'auto_disabled':'auto_enabled'))throw Error('history_'+r.status);await hServer(c);}
@@ -4016,8 +4058,9 @@ function createHistoryObservation(){
       if(historyDiagnostics){rows.push({title:'HTML-строк: '+historyDiagnostics.rawRows+' · распознано: '+historyDiagnostics.acceptedRows+' · пропущено: '+historyDiagnostics.skippedRows});
         var labels={missing_link:'Без ссылки',invalid_url:'Некорректная ссылка',missing_title:'Без названия'};
         Object.keys(labels).forEach(function(k){if(historyDiagnostics.reasons[k])rows.push({title:labels[k]+': '+historyDiagnostics.reasons[k]});});
-        if(historyDiagnostics.skippedRows)rows.push({title:'Неполное наблюдение: автоматическая доставка приостановлена; отдельная ручная проверка доступна.'});
+        if(historyDiagnostics.skippedRows)rows.push({title:historyProof&&historyProof.safe?'Проблемные строки изолированы по HD ID; остальные записи разрешены.':'Неполное наблюдение: автоматическая доставка приостановлена; отдельная ручная проверка доступна.'});
       }
+      if(historyProof){rows.push({title:'Облачная сверка: '+historyProof.scan_no+' · '+(historyProof.safe?'идентификаторы учтены':'не все ID подтверждены')});rows.push({title:'Кандидатов по изменению списка: '+historyProof.eligible.length});rows.push({title:'Сезоны/серии сохранены отдельно; точное время просмотра не подменяется.'});}
       if(historyServer&&historyServer.counts)['pending','leased','attempted','uncertain','confirmed','suppressed'].forEach(function(k){var n=historyServer.counts[k];if(Number.isSafeInteger(n))rows.push({title:'Очередь истории '+k+': '+n});});
       if(d){
         d.pending.slice(0,20).forEach(function(x){rows.push({title:'Добавить: '+x.title+(x.season!==null?' · S'+x.season+' E'+x.episode:'')+' · '+(x.dateLabel||'дата не подтверждена'),reviewId:x.sourceId});});
