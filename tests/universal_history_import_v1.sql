@@ -20,21 +20,28 @@ do $$declare r jsonb;begin
  r:=pg_temp.snap((select jsonb_agg(pg_temp.rowj(i)) from generate_series(100,129) i));
  if r->>'safe'<>'true' then raise exception 'baseline %',r;end if;
 end$$;
-select pg_temp.eq(pg_temp.hist('enqueue','{"media":"tmdb:tv:101","source_id":"101","evidence":"matched_metadata","mode":"backfill","watched_marker":false}'),'import_not_authorized');
+select pg_temp.eq(pg_temp.hist('enqueue','{"media":"tmdb:tv:2101","source_id":"101","evidence":"matched_metadata","mode":"backfill","watched_marker":false}'),'import_not_authorized');
 select pg_temp.eq(pg_temp.hist('import_request'),'import_status');
 do $$declare r jsonb;begin
  r:=pg_temp.hist('import_work');
  if r->>'phase'<>'running' or (r->>'total')::int<>30 or jsonb_array_length(r->'work')<>3 then raise exception 'start %',r;end if;
 end$$;
-select pg_temp.eq(pg_temp.hist('seed','{"revision":11,"keys":["tmdb:tv:100"]}'),'seeded');
-select pg_temp.eq(pg_temp.hist('enqueue','{"media":"tmdb:tv:100","source_id":"100","evidence":"matched_metadata","mode":"backfill","watched_marker":false}'),'suppressed');
-select pg_temp.eq(pg_temp.hist('enqueue','{"media":"tmdb:tv:101","source_id":"101","evidence":"matched_metadata","mode":"backfill","watched_marker":false}'),'pending');
+select pg_temp.eq(pg_temp.hist('seed','{"revision":11,"keys":["tmdb:tv:2100"]}'),'seeded');
+select pg_temp.eq(pg_temp.hist('enqueue','{"media":"tmdb:tv:2100","source_id":"100","evidence":"matched_metadata","mode":"backfill","watched_marker":false}'),'suppressed');
+select pg_temp.eq(pg_temp.hist('enqueue','{"media":"tmdb:tv:2101","source_id":"101","evidence":"matched_metadata","mode":"backfill","watched_marker":false}'),'pending');
 select pg_temp.eq(pg_temp.hist('import_pause'),'import_status');
-select pg_temp.eq(pg_temp.hist('claim','{"media":"tmdb:tv:101"}'),'import_not_authorized');
+do $$declare r jsonb;begin
+ r:=pg_temp.hist('work');
+ if exists(select 1 from jsonb_array_elements(r->'items') j where j->>'media_key'='tmdb:tv:2101') then raise exception 'paused item should not be scheduled';end if;
+end$$;
+select pg_temp.eq(pg_temp.hist('claim','{"media":"tmdb:tv:2101"}'),'import_not_authorized');
 select pg_temp.eq(pg_temp.hist('import_resume'),'import_status');
-select pg_temp.eq(pg_temp.hist('claim','{"media":"tmdb:tv:101"}'),'leased');
-select pg_temp.eq(pg_temp.hist('arm','{"media":"tmdb:tv:101","fence":1,"revision":11,"observation":"absent"}'),'attempted');
-select pg_temp.eq(pg_temp.hist('finish','{"media":"tmdb:tv:101","fence":1,"revision":12,"observation":"present"}'),'confirmed');
+select pg_temp.eq(pg_temp.hist('claim','{"media":"tmdb:tv:2101"}'),'leased');
+select pg_temp.eq(pg_temp.hist('import_pause'),'import_status');
+select pg_temp.eq(pg_temp.hist('arm','{"media":"tmdb:tv:2101","fence":1,"revision":11,"observation":"absent"}'),'import_not_authorized');
+select pg_temp.eq(pg_temp.hist('import_resume'),'import_status');
+select pg_temp.eq(pg_temp.hist('arm','{"media":"tmdb:tv:2101","fence":1,"revision":11,"observation":"absent"}'),'attempted');
+select pg_temp.eq(pg_temp.hist('finish','{"media":"tmdb:tv:2101","fence":1,"revision":12,"observation":"present"}'),'confirmed');
 select pg_temp.eq(pg_temp.hist('import_feedback','{"source_id":"102","reason":"multiple_exact_matches"}'),'feedback_saved');
 select pg_temp.eq(pg_temp.hist('import_feedback','{"source_id":"103","reason":"tmdb_timeout"}'),'feedback_saved');
 do $$declare r jsonb;begin
@@ -45,8 +52,8 @@ do $$declare r jsonb;begin
  r:=pg_temp.hist('import_request');
  if r->>'total'<>'30' then raise exception 'frozen membership %',r;end if;
 end$$;
-select pg_temp.eq(pg_temp.hist('enqueue','{"media":"tmdb:tv:130","source_id":"130","evidence":"matched_metadata","mode":"backfill","watched_marker":false}'),'import_not_authorized');
-select pg_temp.eq(pg_temp.hist('enqueue','{"media":"tmdb:tv:102","source_id":"102","evidence":"manual_confirmed","mode":"backfill","watched_marker":false}'),'pending');
+select pg_temp.eq(pg_temp.hist('enqueue','{"media":"tmdb:tv:2130","source_id":"130","evidence":"matched_metadata","mode":"backfill","watched_marker":false}'),'import_not_authorized');
+select pg_temp.eq(pg_temp.hist('enqueue','{"media":"tmdb:tv:2102","source_id":"102","evidence":"manual_confirmed","mode":"backfill","watched_marker":false}'),'pending');
 reset role;
 do $$begin
  if has_table_privilege('authenticated','lsp_universal_private.history_import_item','SELECT') or has_function_privilege('authenticated','lsp_universal_private.history_import_control(uuid,text,text,jsonb)','EXECUTE') then raise exception 'private access';end if;
