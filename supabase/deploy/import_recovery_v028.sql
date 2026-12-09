@@ -378,7 +378,7 @@ begin
  if p_action='work' and job.phase='running' and p_data->'repair_revision'='4'::jsonb and job.repair_revision<4 then
    update lsp_universal_private.kp_import_item set state=case when media_key is null then 'mapping' else 'ready' end,reason=null,retry_after=null,attempts=0
     where owner_id=u and state='review' and reason in ('readback_conflict','mapping_conflict','tmdb_failed','tmdb_timeout','request_failed')
-      and not exists(select 1 from lsp_universal_private.delivery d where d.owner_id=u and d.target_scope=tgt and d.target_group=kp_import_item.target_group and d.media_key=kp_import_item.media_key and d.state in ('attempted','uncertain','confirmed','suppressed'));
+      and not exists(select 1 from lsp_universal_private.delivery existing_delivery where existing_delivery.owner_id=u and existing_delivery.target_scope=tgt and existing_delivery.target_group=kp_import_item.target_group and existing_delivery.media_key=kp_import_item.media_key and existing_delivery.state in ('attempted','uncertain','confirmed','suppressed'));
    update lsp_universal_private.kp_import_job set repair_revision=4 where owner_id=u returning * into job;
  end if;
  if p_action in ('start','status','pause','resume','work') then
