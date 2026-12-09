@@ -34,7 +34,7 @@ declare
  it lsp_universal_private.kp_import_item%rowtype;
  d lsp_universal_private.delivery%rowtype;
  tgt text; src text; sid text; grp text; m text; ext text; v text; f bigint; rev bigint;
- reason text; r jsonb; counts jsonb; work jsonb:='[]'; reviews jsonb:='[]';
+ v_reason text; r jsonb; counts jsonb; work jsonb:='[]'; reviews jsonb:='[]';
 begin
  if u is null then raise exception 'not_authenticated' using errcode='42501';end if;
  if p_device is null or p_cub_user is null or p_cub_user !~ '^[A-Za-z0-9_-]{1,60}$'
@@ -97,11 +97,11 @@ begin
    return jsonb_build_object('status','mapped');
  end if;
  if p_action='feedback' then
-   reason:=p_data->>'reason';
-   if reason is null or reason !~ '^[a-z_]{1,60}$' then return jsonb_build_object('status','invalid_feedback');end if;
+   v_reason:=p_data->>'reason';
+   if v_reason is null or v_reason !~ '^[a-z_]{1,60}$' then return jsonb_build_object('status','invalid_feedback');end if;
    update lsp_universal_private.kp_import_item set
-     state=case when state<>'uncertain' and (reason in ('mapping_missing','mapping_conflict','unsupported_type','readback_conflict','numeric_alias_conflict','event_conflict') or attempts>=5) then 'review' else state end,
-     reason=reason,attempts=least(attempts+1,1000),retry_after=clock_timestamp()+make_interval(secs=>least(1800,60*(1<<least(attempts,5)))),updated_at=clock_timestamp()
+     state=case when state<>'uncertain' and (v_reason in ('mapping_missing','mapping_conflict','unsupported_type','readback_conflict','numeric_alias_conflict','event_conflict') or attempts>=5) then 'review' else state end,
+     reason=v_reason,attempts=least(attempts+1,1000),retry_after=clock_timestamp()+make_interval(secs=>least(1800,60*(1<<least(attempts,5)))),updated_at=clock_timestamp()
    where owner_id=u and source_id=sid and target_group=grp and state in ('mapping','ready','uncertain');
    return jsonb_build_object('status','feedback_saved');
  end if;
@@ -144,10 +144,10 @@ begin
  -- Every subsequent transition is limited to this job and its exact mapping.
  if not exists(select 1 from lsp_universal_private.source_event where owner_id=u and source_scope=src and event_key=sid and target_scope=tgt and target_group=grp and media_key=m) then return jsonb_build_object('status','not_enqueued');end if;
  if p_action='defer' then
-   reason:=p_data->>'observation';
-   if reason is null or reason !~ '^readback_[a-z_]{1,45}$' then return jsonb_build_object('status','invalid_feedback');end if;
+   v_reason:=p_data->>'observation';
+   if v_reason is null or v_reason !~ '^readback_[a-z_]{1,45}$' then return jsonb_build_object('status','invalid_feedback');end if;
    update lsp_universal_private.delivery set state='pending',worker=null,lease_until=null,
-     preflight_reason=reason,preflight_failures=least(preflight_failures+1,1000),
+     preflight_reason=v_reason,preflight_failures=least(preflight_failures+1,1000),
      preflight_retry_after=clock_timestamp()+interval '5 minutes',updated_at=clock_timestamp()
    where owner_id=u and target_scope=tgt and target_group=grp and media_key=m and state='leased' and worker=p_device and fence=f and lease_until>clock_timestamp() and before_revision is null;
    if not found then return jsonb_build_object('status','stale_fence');end if;
