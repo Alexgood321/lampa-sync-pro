@@ -37,7 +37,7 @@ begin
  return jsonb_build_object('status','cycle_saved');
 end;$$;
 create function lsp_universal_private.reliability_health(u uuid) returns jsonb language sql security invoker set search_path=pg_catalog as $$
- select jsonb_build_object('status','health','watchdog',coalesce(r.watchdog_status,'unknown'),'attempt_at',r.attempt_at,'finished_at',r.finished_at,'result',r.last_result,'failures',coalesce(r.failures,0),'last_scan',s.scanned_ms,'scan_no',s.scan_no)
+ select jsonb_build_object('status','health','watchdog',coalesce(r.watchdog_status,'unknown'),'attempt_at',r.attempt_at,'finished_at',r.finished_at,'result',r.last_result,'failures',coalesce(r.failures,0),'last_scan',s.scanned_ms,'scan_no',s.scan_no,'review_pending',(select count(*) from lsp_universal_private.history_observed_source os where os.owner_id=u and os.review_reason is not null and not exists(select 1 from lsp_universal_private.history_intent i where i.owner_id=u and i.source_id=os.source_id)),'waiting_mapping',(select count(*) from lsp_universal_private.history_observed_source os where os.owner_id=u and os.eligible_to_ms is not null and os.review_reason is null and not exists(select 1 from lsp_universal_private.history_intent i where i.owner_id=u and i.source_id=os.source_id)))
  from (select u owner_id) x left join lsp_universal_private.reliability_state r using(owner_id)
  left join lsp_universal_private.history_scan_state s using(owner_id)
 $$;
@@ -215,8 +215,8 @@ begin
    update lsp_universal_private.history_observed_source s set
      attempts=least(s.attempts+1,1000),last_error=ev,
      retry_after=clock_timestamp()+make_interval(secs=>least(21600,60*(1<<least(s.attempts,8)))),
-     review_reason=case when s.attempts>=4 then 'mapping_review' else s.review_reason end,
-     review_from_ms=case when s.attempts>=4 then s.eligible_from_ms else s.review_from_ms end
+     review_reason=case when s.attempts>=4 and ev in ('source_identity_missing','source_type_year_missing','source_title_missing','imdb_conflict','external_id_not_verified','multiple_exact_matches','original_not_found','details_disagree','director_conflict','runtime_conflict','corroboration_missing','mapping_conflict') then 'mapping_review' else s.review_reason end,
+     review_from_ms=case when s.attempts>=4 and ev in ('source_identity_missing','source_type_year_missing','source_title_missing','imdb_conflict','external_id_not_verified','multiple_exact_matches','original_not_found','details_disagree','director_conflict','runtime_conflict','corroboration_missing','mapping_conflict') then s.eligible_from_ms else s.review_from_ms end
    where s.owner_id=u and s.source_id=sid and s.eligible_to_ms is not null and s.review_reason is null
      and not exists(select 1 from lsp_universal_private.history_intent i where i.owner_id=u and i.source_id=sid);
    if not found then return jsonb_build_object('status','feedback_ignored');end if;
@@ -247,15 +247,17 @@ begin
    ) q;
    return jsonb_build_object('status','work','items',rows);
  end if;
- m:=p_data->>'media';
- if m is null or m !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$' then return jsonb_build_object('status','invalid_media');end if;
  if p_action='work_feedback' then
-   -- Rotate skipped/stalled work, never reset an attempt or permit a POST.
+   -- One bounded batch. Rotate work, never reset an attempt or permit a POST.
+   if jsonb_typeof(p_data->'keys') is distinct from 'array' or jsonb_array_length(p_data->'keys')>100 or
+      exists(select 1 from jsonb_array_elements(p_data->'keys') j(v) where jsonb_typeof(v)<>'string' or (v#>>'{}') !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$') then return jsonb_build_object('status','invalid_feedback');end if;
    update lsp_universal_private.delivery set updated_at=clock_timestamp()
-     where owner_id=u and target_scope=tgt and target_group='history' and media_key=m
+     where owner_id=u and target_scope=tgt and target_group='history' and media_key in (select jsonb_array_elements_text(p_data->'keys'))
      and state in ('pending','leased','attempted','uncertain');
    return jsonb_build_object('status','feedback_saved');
  end if;
+ m:=p_data->>'media';
+ if m is null or m !~ '^tmdb:(movie|tv):[1-9][0-9]{0,11}$' then return jsonb_build_object('status','invalid_media');end if;
  if p_action='enqueue' then
    sid:=p_data->>'source_id';ev:=p_data->>'evidence';ext:=p_data->>'external_id';mode:=p_data->>'mode';
    if sid is null or sid !~ '^[1-9][0-9]{0,11}$' or ev is null or ev not in ('manual_confirmed','verified_external_id','matched_metadata') or mode is null or mode not in ('manual','auto','auto_delta') or

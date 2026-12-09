@@ -30,6 +30,8 @@ do $$declare r jsonb;begin
  if r->'eligible'<>'["152","153"]'::jsonb then raise exception 'new delta %',r;end if;
 end$$;
 select pg_temp.eq(pg_temp.hist('candidate_feedback','{"source_id":"152","reason":"tmdb_timeout"}'),'feedback_saved');
+select pg_temp.eq(pg_temp.hist('work_feedback','{"keys":["tmdb:movie:100"]}'),'feedback_saved');
+select pg_temp.eq(pg_temp.hist('work_feedback','{"keys":["invalid"]}'),'invalid_feedback');
 do $$declare r jsonb;begin
  r:=pg_temp.snap((select jsonb_agg(pg_temp.rowj(i)) from generate_series(100,153) i));
  if r->'eligible'<>'["153"]'::jsonb then raise exception 'fair retry %',r;end if;

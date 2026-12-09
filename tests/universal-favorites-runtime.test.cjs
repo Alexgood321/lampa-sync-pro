@@ -4,7 +4,7 @@ const src=fs.readFileSync(require.resolve('../lampa-sync-pro.js'),'utf8');
 const body=src.slice(src.indexOf('  var universalFavorites=(function(){'),src.indexOf('  function registerSettings() {'));
 function fixture(opts={}){
  const db=new Map(),reports=[],notes=[],timers=new Map(),calls=[],cloudCalls=[],posts=[];let queueState=null,revision=42,rows=[],hPilot=false,hAuto=false,hBound=false,hRows=[],hQueue=new Map(),hSkipped=0,hQuarantine=[],hSeen=new Set(),hEligible=[],hScan=0,hSafe=false;
- let seq=0,historyFault=false,hangHistory=false,releaseHistory=null, items=[{sourceId:'123',title:'Film',year:'2025',kind:'movie'}],fault=false,cubFault=false,scope='source-a',observation=false,hangSource=false,hangCub=false,releaseSource=null,releaseCub=null;
+ let seq=0,historyFault=false,cloudSnapshotFault=false,hangHistory=false,releaseHistory=null, items=[{sourceId:'123',title:'Film',year:'2025',kind:'movie'}],fault=false,cubFault=false,scope='source-a',observation=false,hangSource=false,hangCub=false,releaseSource=null,releaseCub=null;
  const state={auth:{},userId:'11111111-1111-1111-1111-111111111111',deviceId:'22222222-2222-2222-2222-222222222222'};
  const permit={sync:true,user:{id:5},profile:{id:1},token:'secret-test-token'};
  const adapter={version:1,context:()=>({scope}),scan:async()=>{calls.push('source');if(fault)throw Error('source_read_failed');if(hangSource)await new Promise(r=>{releaseSource=r;});return {scope,complete:true,authenticated:true,items,...(observation?{evidence:{mode:'observation',unknownCounts:0,pathOnly:0,passes:2}}:{})};}};
@@ -31,6 +31,7 @@ function fixture(opts={}){
      if(a==='seed')return out('seeded');
      if(a==='status')return out('bound',{pilot:hPilot,auto:hAuto,counts:{confirmed:[...hQueue.values()].filter(x=>x.state==='confirmed').length}});
      if(a==='snapshot'){
+       if(cloudSnapshotFault)return done(Error('cloud_unavailable'));
        assert.ok(opts.delta);assert.equal(d.proof,2);assert.equal(d.raw_rows,d.rows.length);
        const safe=d.rows.every(r=>r.source_id!==null);if(!safe||!hSafe)hEligible=[];
        for(const r of d.rows){if(safe&&hSafe&&hScan&&!hSeen.has(r.source_id)&&!r.quarantined)hEligible.push(r.source_id);if(r.source_id)hSeen.add(r.source_id);}
@@ -72,7 +73,7 @@ function fixture(opts={}){
  const tick=()=>new Promise(resolve=>setImmediate(resolve));
  async function enable(){pilot.toggle();reports.at(-1).onSelect({enable:true});await tick();}
  async function scan(){pilot.scan();await tick();}
- return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,cloudCalls,posts,hQueue,setHistoryFault:x=>historyFault=x,hangHistory:x=>hangHistory=x,releaseHistory:()=>releaseHistory&&releaseHistory(),setVisibility:x=>win.document.visibilityState=x,fireId:id=>{const e=timers.get(id);assert.ok(e,'timer exists '+id);timers.delete(id);e.f();},setHistory:x=>hRows=x,setHistorySkipped:x=>hSkipped=x,setHistoryQuarantine:x=>hQuarantine=x,readHistory:()=>JSON.parse(db.get('lsp_universal_history_observation_v1')||'null'),getQueue:()=>queueState,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x,hangSource:x=>hangSource=x,hangCub:x=>hangCub=x,releaseSource:()=>releaseSource&&releaseSource(),releaseCub:()=>releaseCub&&releaseCub(),tick,fire:ms=>{const e=[...timers].find(([id,v])=>v.n===ms);assert.ok(e,'timer exists '+ms);timers.delete(e[0]);e[1].f();}};
+ return {pilot,read,enable,scan,calls,db,reports,notes,timers,permit,cloudCalls,posts,hQueue,setHistoryFault:x=>historyFault=x,setCloudSnapshotFault:x=>cloudSnapshotFault=x,hangHistory:x=>hangHistory=x,releaseHistory:()=>releaseHistory&&releaseHistory(),setVisibility:x=>win.document.visibilityState=x,fireId:id=>{const e=timers.get(id);assert.ok(e,'timer exists '+id);timers.delete(id);e.f();},setHistory:x=>hRows=x,setHistorySkipped:x=>hSkipped=x,setHistoryQuarantine:x=>hQuarantine=x,readHistory:()=>JSON.parse(db.get('lsp_universal_history_observation_v1')||'null'),getQueue:()=>queueState,setItems:x=>items=x,setFault:x=>fault=x,setCubFault:x=>cubFault=x,setScope:x=>scope=x,setObservation:x=>observation=x,hangSource:x=>hangSource=x,hangCub:x=>hangCub=x,releaseSource:()=>releaseSource&&releaseSource(),releaseCub:()=>releaseCub&&releaseCub(),tick,fire:ms=>{const e=[...timers].find(([id,v])=>v.n===ms);assert.ok(e,'timer exists '+ms);timers.delete(e[0]);e[1].f();}};
 }
 test('existing Sync Pro registers pilot, off by default and no startup traffic',()=>{const f=fixture();f.pilot.start();assert.equal(f.calls.length,0);assert.equal(f.timers.size,0);assert.match(src,/universalFavorites\.start\(\)/);});
 test('baseline emits zero pending additions',async()=>{const f=fixture();await f.enable();assert.deepEqual(f.read().members,['123']);assert.deepEqual(f.read().pending,[]);assert.deepEqual(f.calls,['source','bookmarks/dump']);assert.ok(!JSON.stringify(f.read()).includes('secret-test-token'));});
@@ -210,4 +211,13 @@ test('large accounted source delta is persisted without automatic replay when au
  const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
  f.setHistory([hrow(123),...Array.from({length:25},(_,i)=>hrow(200+i))]);await historyMenu(f,'scan');
  assert.equal(f.readHistory().rows.length,26);assert.equal(f.readHistory().pending.length,25);assert.equal(f.posts.length,0);
+});
+
+test('local source journal persists before a failed cloud snapshot and later recovers',async()=>{
+ const f=fixture({delivery:true,history:true,delta:true});await historySetup(f);
+ const old=f.readHistory().revision;
+ f.setCloudSnapshotFault(true);f.setHistory([hrow(123),hrow(125)]);await historyMenu(f,'scan');
+ assert.equal(f.readHistory().revision,old+1);assert.equal(f.readHistory().pending.length,1);assert.equal(f.posts.length,0);
+ f.setCloudSnapshotFault(false);f.fire(60000);await f.tick();
+ assert.equal(f.readHistory().revision,old+2);assert.equal(f.readHistory().pending.length,1);
 });

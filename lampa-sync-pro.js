@@ -3981,11 +3981,10 @@ function createHistoryObservation(){
       if(!['pending','leased','attempted','uncertain','confirmed','suppressed'].includes(r.status))throw Error('history_'+r.status);
       hConsume(c,item.sourceId);return r.status;
     }
-    async function hWorkFeedback(c,media){if(hContext(c))try{await hCloud(c,'work_feedback',{media:media});}catch(ignore){}}
     async function hDrain(c){
       var jobs=await hCloud(c,'work');
       if(jobs.status!=='work'||!Array.isArray(jobs.items))throw Error('history_work_failed');
-      var processed=0;
+      var processed=0,rotate=[];
       for(var n=0;n<Math.min(100,jobs.items.length)&&processed<3;n++){
         try{
         var j=jobs.items[n],m=j&&typeof j.media_key==='string'&&j.media_key.match(/^tmdb:(movie|tv):([1-9]\d{0,11})$/);
@@ -3995,12 +3994,12 @@ function createHistoryObservation(){
           var old=await freshCub(c),r=cubReader.targetReadback(old,j.media_key,'history');
           if(j.state==='attempted')await hCloud(c,'expire',{media:j.media_key});
           if(r.state==='present')await hCloud(c,'reconcile',{media:j.media_key,revision:r.version,observation:'present'});
-          await hWorkFeedback(c,j.media_key);continue;
+          rotate.push(j.media_key);continue;
         }
-        if(!hValid(c,j.source_id)){await hWorkFeedback(c,j.media_key);continue;}
+        if(!hValid(c,j.source_id)){rotate.push(j.media_key);continue;}
         processed++;
         var card=canon(await tmdb(c,m[1]+'/'+m[2]+'?append_to_response=external_ids'),m[1]);
-        if(!card||card.media!==j.media_key||!hValid(c,j.source_id)){await hWorkFeedback(c,j.media_key);continue;}
+        if(!card||card.media!==j.media_key||!hValid(c,j.source_id)){rotate.push(j.media_key);continue;}
         function current(){return hValid(c,j.source_id)?{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile,sessionEpoch:'same_live_context'}:null;}
         var result=await cubExecutor.deliver({enabled:true,capabilityVerified:true,legacyHistoryVerified:true,group:'history',media:j.media_key,card:card.card,
           worker:c.device,binding:{owner:c.owner,target:target(c),cubAccount:c.cubUser,cubProfile:c.cubProfile},context:current,
@@ -4009,8 +4008,9 @@ function createHistoryObservation(){
           cub:{dump:function(){if(!current())throw Error('scope_changed');return freshCub(c);},add:function(payload){if(!current())throw Error('scope_changed');return bounded(L.Account.Api.load('bookmarks/add',{},payload),10000,'cub_post_timeout');}}});
         historyStatus=result.status;
         if(result.status==='confirmed'&&same(c)&&L.Account.Bookmarks&&typeof L.Account.Bookmarks.update==='function')try{L.Account.Bookmarks.update();}catch(ignore){}
-        }catch(e){historyStatus=errorCode(e);if(j&&typeof j.media_key==='string')await hWorkFeedback(c,j.media_key);}
+        }catch(e){historyStatus=errorCode(e);if(j&&typeof j.media_key==='string')rotate.push(j.media_key);}
       }
+      if(rotate.length&&hContext(c))try{await hCloud(c,'work_feedback',{keys:rotate});}catch(ignore){}
       await hServer(c);
     }
     async function hDetailed(c){
@@ -4043,6 +4043,9 @@ function createHistoryObservation(){
         }
         var current=hRead();if(!hContext(c)||!current||current.revision!==d.revision)throw Error('history_journal_changed');
         var next=historyCore.advance(d,snap,Date.now());
+        // The local journal is durable even if Supabase or CUB is offline.
+        // Only a committed current cloud proof authorizes delta delivery.
+        hSave(next);
         // Cloud observations use a separate ledger; no synthetic watch_state.
         // Old adapters can still use the old exact-timestamp path, but only
         // new double-read proof enables delta delivery and quarantine tolerance.
@@ -4192,7 +4195,7 @@ function createHistoryObservation(){
         Object.keys(labels).forEach(function(k){if(historyDiagnostics.reasons[k])rows.push({title:labels[k]+': '+historyDiagnostics.reasons[k]});});
         if(historyDiagnostics.skippedRows)rows.push({title:historyProof&&historyProof.safe?(historyProof.isolated?'Одна стабильная строка без HD ID изолирована; остальные записи разрешены.':'Проблемные строки изолированы по HD ID; остальные записи разрешены.'):'Неполное наблюдение: автоматическая доставка приостановлена; отдельная ручная проверка доступна.'});
       }
-      if(historyHealth){rows.push({title:'Облачный watchdog: '+({healthy:'в норме',overdue:'пропущен срок',paused:'пауза',no_baseline:'нет базовой сверки',unknown:'ожидание'}[historyHealth.watchdog]||historyHealth.watchdog)});rows.push({title:'Ошибок подряд: '+(historyHealth.failures||0)});}
+      if(historyHealth){rows.push({title:'Облачный watchdog: '+({healthy:'в норме',overdue:'пропущен срок',paused:'пауза',no_baseline:'нет базовой сверки',unknown:'ожидание'}[historyHealth.watchdog]||historyHealth.watchdog)});rows.push({title:'Ошибок подряд: '+(historyHealth.failures||0)});if(Number.isSafeInteger(historyHealth.waiting_mapping))rows.push({title:'Облачные кандидаты: '+historyHealth.waiting_mapping});if(Number.isSafeInteger(historyHealth.review_pending))rows.push({title:'Облачные записи для проверки: '+historyHealth.review_pending});}
       if(historyProof){if(historyProof.burst||historyProof.gap)rows.push({title:'Большой пакет / долгий простой: новые карточки сохранены для проверки, без автоимпорта'});rows.push({title:'Облачная сверка: '+historyProof.scan_no+' · '+(historyProof.safe?(historyProof.isolated?'стабильная изоляция':'идентификаторы учтены'):'требуется стабильная сверка')});rows.push({title:'Кандидатов по изменению списка: '+historyProof.eligible.length});rows.push({title:'Сезоны/серии сохранены отдельно; точное время просмотра не подменяется.'});}
       if(historyServer&&historyServer.counts)['pending','leased','attempted','uncertain','confirmed','suppressed'].forEach(function(k){var n=historyServer.counts[k];if(Number.isSafeInteger(n))rows.push({title:'Очередь истории '+k+': '+n});});
       if(d){
